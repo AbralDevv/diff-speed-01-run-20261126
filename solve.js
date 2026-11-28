@@ -299,6 +299,85 @@ function internAndCompact32(shortArr, longArr, shortNoNL, longNoNL) {
 }
 
 /**
+ * Ultra-thin h-guided sliding-beam forward Myers (halfBeam=6, ~24k cells/case)
+ * returning a valid edit-script length U >= D* in < 1 ms/case.
+ */
+function hGuidedBeamUB16(a, b, v0, halfBeam, remUA, maxScoreA, remUB, maxScoreB) {
+  const n = a.length;
+  const m = b.length;
+  const delta = n - m;
+  const maxD = n + m < 16384 ? n + m : 16384;
+  const W = halfBeam * 2 + 4;
+  const prev = new Uint16Array(W);
+  const curr = new Uint16Array(W);
+  prev[0] = v0;
+  let pMinK = 0;
+  let pMaxK = 0;
+  for (let d = 1; d <= maxD; d++) {
+    let kMin = pMinK - 1;
+    let kMax = pMaxK + 1;
+    if (kMin < -m) {
+      kMin = -m;
+      if (((kMin + d) & 1) !== 0) kMin++;
+    }
+    if (kMax > n) {
+      kMax = n;
+      if (((kMax + d) & 1) !== 0) kMax--;
+    }
+    const pCnt = ((pMaxK - pMinK) >> 1) + 1;
+    let pIdx = (kMin + 1 - pMinK) >> 1;
+    let xPrev = pIdx - 1 >= 0 && pIdx - 1 < pCnt ? prev[pIdx - 1] : SENT16;
+    let bestH = 1073741824;
+    let bestScore = -1;
+    let bestK = kMin;
+    let cIdx = 0;
+    let mk = m + kMin;
+    for (let k = kMin; k <= kMax; k += 2, pIdx++, cIdx++, mk += 2) {
+      const xIns = pIdx >= 0 && pIdx < pCnt ? prev[pIdx] : SENT16;
+      const xLimit = n < mk ? n : mk;
+      const cd = xPrev < n ? xPrev + 1 : -1;
+      const ci = xIns <= xLimit ? xIns : -1;
+      xPrev = xIns;
+      let x = cd >= ci ? cd : ci;
+      if (x >= 0) {
+        let y = x - k;
+        while (x < xLimit && a[x] === b[y]) {
+          x++;
+          y++;
+        }
+        curr[cIdx] = x;
+        if (k === delta && x === n) return d;
+        const scA = maxScoreA[x];
+        const scB = maxScoreB[y];
+        let h = remUA[x] + remUB[y] - (scA < scB ? scA : scB);
+        const diffK = delta - k;
+        const absD = diffK < 0 ? -diffK : diffK;
+        if (absD > h) h = absD;
+        const score = x + y;
+        if (h < bestH || (h === bestH && score > bestScore)) {
+          bestH = h;
+          bestScore = score;
+          bestK = k;
+        }
+      } else {
+        curr[cIdx] = SENT16;
+      }
+    }
+    if (bestScore < 0) return n + m;
+    let nMinK = bestK - halfBeam * 2;
+    let nMaxK = bestK + halfBeam * 2;
+    if (nMinK < kMin) nMinK = kMin;
+    if (nMaxK > kMax) nMaxK = kMax;
+    const sOff = (nMinK - kMin) >> 1;
+    const cnt = ((nMaxK - nMinK) >> 1) + 1;
+    for (let i = 0; i < cnt; i++) prev[i] = curr[sOff + i];
+    pMinK = nMinK;
+    pMaxK = nMaxK;
+  }
+  return n + m;
+}
+
+/**
  * Fast sliding-beam forward Myers (no trace saved) returning a valid
  * edit-script length U >= D* (exact upper bound, or n + m if out of beam).
  */
@@ -773,16 +852,16 @@ function editRuns16(a, b, aMap, bMap, origN, origM, isUniq, posA, posB, uniqCoun
   let remUB = null;
   let maxScoreB = null;
   if (U > 512) {
-    U = slidingBeamUB16(a, b, v0, 32);
-    if (U === n + m && U > 1024) U = slidingBeamUB16(a, b, v0, 128);
-    if (U < n + m && U > 256 && uniqCount >= 16) {
+    if (uniqCount >= 16) {
       const sA = computeSideScore16(a, b, isUniq, posB);
       const sB = computeSideScore16(b, a, isUniq, posA);
       remUA = sA.remU;
       maxScoreA = sA.maxScore;
       remUB = sB.remU;
       maxScoreB = sB.maxScore;
+      U = hGuidedBeamUB16(a, b, v0, 6, remUA, maxScoreA, remUB, maxScoreB);
     }
+    if (U === n + m) U = slidingBeamUB16(a, b, v0, 64);
   }
   const trace = myersForward16(a, b, v0, U, remUA, maxScoreA, remUB, maxScoreB);
   return backtrace16(n, m, trace.finalD, trace.rowBuf, trace.rowOff, trace.rowJMin, trace.rowJMax, aMap, bMap, origN, origM);
