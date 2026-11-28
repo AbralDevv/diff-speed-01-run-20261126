@@ -62,12 +62,11 @@ function tokenize(text) {
  * jMax > prevJMax is peeled so the inner loop reads prevBuf unconditionally,
  * and completion on k = n - m is checked once per row.
  */
-function editRuns16(a, b) {
+function editRuns16(a, b, aMap, bMap, origN, origM) {
   const n = a.length;
   const m = b.length;
-  if (n === 0 && m === 0) return { chg: new Int32Array(0), numChg: 0, deleted: 0, inserted: 0 };
-  if (n === 0) return { chg: Int32Array.of(0, 0, 0, m), numChg: 1, deleted: 0, inserted: m };
-  if (m === 0) return { chg: Int32Array.of(0, 0, n, 0), numChg: 1, deleted: n, inserted: 0 };
+  if (origN === 0 && origM === 0) return { chg: new Int32Array(0), numChg: 0, deleted: 0, inserted: 0 };
+  if (n === 0 || m === 0) return { chg: Int32Array.of(0, 0, origN, origM), numChg: 1, deleted: origN, inserted: origM };
 
   const delta = n - m;
   const absDelta = delta < 0 ? -delta : delta;
@@ -87,86 +86,87 @@ function editRuns16(a, b) {
   rowJMax[0] = 0;
   slab[0] = v0;
   slabPos = 1;
-  if (v0 === n && v0 === m) return { chg: new Int32Array(0), numChg: 0, deleted: 0, inserted: 0 };
 
-  let finalD = -1;
+  let finalD = v0 === n && v0 === m ? 0 : -1;
   let prevJMin = 0;
   let prevJMax = 0;
   let prevBuf = slab;
   let prevOff = 0;
 
-  for (let d = 1; d <= n + m; d++) {
-    const jMin = d > m ? ((d - m + 1) >> 1) : 0;
-    const jMax = d > n ? ((d + n) >> 1) : d;
-    const need = jMax - jMin + 1;
-    if (slabPos + need > slab.length) {
-      if (slabCap < SLAB16_MAX) slabCap <<= 1;
-      slab = new Uint16Array(need > slabCap ? need : slabCap);
-      slabPos = 0;
-    }
-    const off = slabPos - jMin;
-    rowBuf[d] = slab;
-    rowOff[d] = off;
-    rowJMin[d] = jMin;
-    rowJMax[d] = jMax;
-    slabPos += need;
-
-    let k = 2 * jMin - d;
-    let mk = m + k;
-    let xPrev = jMin > prevJMin ? prevBuf[prevOff + jMin - 1] : SENT16;
-    const jEnd = jMax < prevJMax ? jMax : prevJMax;
-    const pEnd = prevOff + jEnd;
-    let cIdx = off + jMin;
-    for (let pIdx = prevOff + jMin; pIdx <= pEnd; pIdx++, cIdx++, k += 2, mk += 2) {
-      const xIns = prevBuf[pIdx];
-      const xLimit = n < mk ? n : mk;
-      const cd = xPrev < n ? xPrev + 1 : -1;
-      const ci = xIns <= xLimit ? xIns : -1;
-      xPrev = xIns;
-      let x = cd >= ci ? cd : ci;
-      if (x >= 0) {
-        let y = x - k;
-        while (x < xLimit && a[x] === b[y]) {
-          x++;
-          y++;
-        }
-        slab[cIdx] = x;
-      } else {
-        slab[cIdx] = SENT16;
+  if (finalD < 0) {
+    for (let d = 1; d <= n + m; d++) {
+      const jMin = d > m ? ((d - m + 1) >> 1) : 0;
+      const jMax = d > n ? ((d + n) >> 1) : d;
+      const need = jMax - jMin + 1;
+      if (slabPos + need > slab.length) {
+        if (slabCap < SLAB16_MAX) slabCap <<= 1;
+        slab = new Uint16Array(need > slabCap ? need : slabCap);
+        slabPos = 0;
       }
-    }
-    if (jMax > prevJMax) {
-      if (xPrev < n) {
-        let x = xPrev + 1;
-        let y = x - k;
+      const off = slabPos - jMin;
+      rowBuf[d] = slab;
+      rowOff[d] = off;
+      rowJMin[d] = jMin;
+      rowJMax[d] = jMax;
+      slabPos += need;
+
+      let k = 2 * jMin - d;
+      let mk = m + k;
+      let xPrev = jMin > prevJMin ? prevBuf[prevOff + jMin - 1] : SENT16;
+      const jEnd = jMax < prevJMax ? jMax : prevJMax;
+      const pEnd = prevOff + jEnd;
+      let cIdx = off + jMin;
+      for (let pIdx = prevOff + jMin; pIdx <= pEnd; pIdx++, cIdx++, k += 2, mk += 2) {
+        const xIns = prevBuf[pIdx];
         const xLimit = n < mk ? n : mk;
-        while (x < xLimit && a[x] === b[y]) {
-          x++;
-          y++;
+        const cd = xPrev < n ? xPrev + 1 : -1;
+        const ci = xIns <= xLimit ? xIns : -1;
+        xPrev = xIns;
+        let x = cd >= ci ? cd : ci;
+        if (x >= 0) {
+          let y = x - k;
+          while (x < xLimit && a[x] === b[y]) {
+            x++;
+            y++;
+          }
+          slab[cIdx] = x;
+        } else {
+          slab[cIdx] = SENT16;
         }
-        slab[cIdx] = x;
-      } else {
-        slab[cIdx] = SENT16;
       }
-    }
+      if (jMax > prevJMax) {
+        if (xPrev < n) {
+          let x = xPrev + 1;
+          let y = x - k;
+          const xLimit = n < mk ? n : mk;
+          while (x < xLimit && a[x] === b[y]) {
+            x++;
+            y++;
+          }
+          slab[cIdx] = x;
+        } else {
+          slab[cIdx] = SENT16;
+        }
+      }
 
-    if (d >= absDelta && ((d - delta) & 1) === 0 && slab[off + ((delta + d) >> 1)] === n) {
-      finalD = d;
-      break;
+      if (d >= absDelta && ((d - delta) & 1) === 0 && slab[off + ((delta + d) >> 1)] === n) {
+        finalD = d;
+        break;
+      }
+      prevJMin = jMin;
+      prevJMax = jMax;
+      prevBuf = slab;
+      prevOff = off;
     }
-    prevJMin = jMin;
-    prevJMax = jMax;
-    prevBuf = slab;
-    prevOff = off;
   }
   if (finalD < 0) throw new Error('makefun-diff: the search ended without reaching both ends');
 
   let chg = new Int32Array(256);
   let numChg = 0;
-  let curDels = 0;
-  let curIns = 0;
   let deleted = 0;
   let inserted = 0;
+  let nextA = origN;
+  let nextB = origM;
   let d = finalD;
   let k = delta;
   let x = n;
@@ -190,46 +190,75 @@ function editRuns16(a, b) {
     }
     const byDeletion = candDel >= candIns;
     const xPre = byDeletion ? candDel : candIns;
-    if (x - xPre > 0 && (curDels | curIns) !== 0) {
+    for (let rx = x - 1, ry = x - 1 - k; rx >= xPre; rx--, ry--) {
+      const oa = aMap[rx];
+      const ob = bMap[ry];
+      const dels = nextA - oa - 1;
+      const ins = nextB - ob - 1;
+      if ((dels | ins) !== 0) {
+        if (numChg * 4 === chg.length) {
+          const bigger = new Int32Array(chg.length * 2);
+          bigger.set(chg);
+          chg = bigger;
+        }
+        const w = numChg * 4;
+        chg[w] = oa + 1;
+        chg[w + 1] = ob + 1;
+        chg[w + 2] = dels;
+        chg[w + 3] = ins;
+        numChg++;
+        deleted += dels;
+        inserted += ins;
+      }
+      nextA = oa;
+      nextB = ob;
+    }
+    if (byDeletion) {
+      k = k - 1;
+      x = xPre - 1;
+    } else {
+      k = k + 1;
+      x = xPre;
+    }
+    d--;
+  }
+  for (let rx = x - 1; rx >= 0; rx--) {
+    const oa = aMap[rx];
+    const ob = bMap[rx];
+    const dels = nextA - oa - 1;
+    const ins = nextB - ob - 1;
+    if ((dels | ins) !== 0) {
       if (numChg * 4 === chg.length) {
         const bigger = new Int32Array(chg.length * 2);
         bigger.set(chg);
         chg = bigger;
       }
       const w = numChg * 4;
-      chg[w] = x;
-      chg[w + 1] = x - k;
-      chg[w + 2] = curDels;
-      chg[w + 3] = curIns;
+      chg[w] = oa + 1;
+      chg[w + 1] = ob + 1;
+      chg[w + 2] = dels;
+      chg[w + 3] = ins;
       numChg++;
-      curDels = 0;
-      curIns = 0;
+      deleted += dels;
+      inserted += ins;
     }
-    if (byDeletion) {
-      curDels++;
-      deleted++;
-      k = k - 1;
-      x = xPre - 1;
-    } else {
-      curIns++;
-      inserted++;
-      k = k + 1;
-      x = xPre;
-    }
-    d--;
+    nextA = oa;
+    nextB = ob;
   }
-  if ((curDels | curIns) !== 0) {
+  if ((nextA | nextB) !== 0) {
     if (numChg * 4 === chg.length) {
       const bigger = new Int32Array(chg.length * 2);
       bigger.set(chg);
       chg = bigger;
     }
     const w = numChg * 4;
-    chg[w] = x;
-    chg[w + 1] = x - k;
-    chg[w + 2] = curDels;
-    chg[w + 3] = curIns;
+    chg[w] = 0;
+    chg[w + 1] = 0;
+    chg[w + 2] = nextA;
+    chg[w + 3] = nextB;
     numChg++;
+    deleted += nextA;
+    inserted += nextB;
   }
   return { chg, numChg, deleted, inserted };
 }
@@ -237,12 +266,11 @@ function editRuns16(a, b) {
 /**
  * Exact Myers search fallback for n >= 65535 using Int32Array slabs (sentinel -1).
  */
-function editRuns32(a, b) {
+function editRuns32(a, b, aMap, bMap, origN, origM) {
   const n = a.length;
   const m = b.length;
-  if (n === 0 && m === 0) return { chg: new Int32Array(0), numChg: 0, deleted: 0, inserted: 0 };
-  if (n === 0) return { chg: Int32Array.of(0, 0, 0, m), numChg: 1, deleted: 0, inserted: m };
-  if (m === 0) return { chg: Int32Array.of(0, 0, n, 0), numChg: 1, deleted: n, inserted: 0 };
+  if (origN === 0 && origM === 0) return { chg: new Int32Array(0), numChg: 0, deleted: 0, inserted: 0 };
+  if (n === 0 || m === 0) return { chg: Int32Array.of(0, 0, origN, origM), numChg: 1, deleted: origN, inserted: origM };
 
   const delta = n - m;
   const absDelta = delta < 0 ? -delta : delta;
@@ -262,86 +290,87 @@ function editRuns32(a, b) {
   rowJMax[0] = 0;
   slab[0] = v0;
   slabPos = 1;
-  if (v0 === n && v0 === m) return { chg: new Int32Array(0), numChg: 0, deleted: 0, inserted: 0 };
 
-  let finalD = -1;
+  let finalD = v0 === n && v0 === m ? 0 : -1;
   let prevJMin = 0;
   let prevJMax = 0;
   let prevBuf = slab;
   let prevOff = 0;
 
-  for (let d = 1; d <= n + m; d++) {
-    const jMin = d > m ? ((d - m + 1) >> 1) : 0;
-    const jMax = d > n ? ((d + n) >> 1) : d;
-    const need = jMax - jMin + 1;
-    if (slabPos + need > slab.length) {
-      if (slabCap < SLAB32_MAX) slabCap <<= 1;
-      slab = new Int32Array(need > slabCap ? need : slabCap);
-      slabPos = 0;
-    }
-    const off = slabPos - jMin;
-    rowBuf[d] = slab;
-    rowOff[d] = off;
-    rowJMin[d] = jMin;
-    rowJMax[d] = jMax;
-    slabPos += need;
-
-    let k = 2 * jMin - d;
-    let mk = m + k;
-    let xPrev = jMin > prevJMin ? prevBuf[prevOff + jMin - 1] : -2;
-    const jEnd = jMax < prevJMax ? jMax : prevJMax;
-    const pEnd = prevOff + jEnd;
-    let cIdx = off + jMin;
-    for (let pIdx = prevOff + jMin; pIdx <= pEnd; pIdx++, cIdx++, k += 2, mk += 2) {
-      const xIns = prevBuf[pIdx];
-      const cd = xPrev >= 0 && xPrev < n ? xPrev + 1 : -1;
-      const ci = xIns >= 0 && xIns <= mk ? xIns : -1;
-      xPrev = xIns;
-      let x = cd >= ci ? cd : ci;
-      if (x >= 0) {
-        let y = x - k;
-        const xLimit = n < mk ? n : mk;
-        while (x < xLimit && a[x] === b[y]) {
-          x++;
-          y++;
-        }
-        slab[cIdx] = x;
-      } else {
-        slab[cIdx] = -1;
+  if (finalD < 0) {
+    for (let d = 1; d <= n + m; d++) {
+      const jMin = d > m ? ((d - m + 1) >> 1) : 0;
+      const jMax = d > n ? ((d + n) >> 1) : d;
+      const need = jMax - jMin + 1;
+      if (slabPos + need > slab.length) {
+        if (slabCap < SLAB32_MAX) slabCap <<= 1;
+        slab = new Int32Array(need > slabCap ? need : slabCap);
+        slabPos = 0;
       }
-    }
-    if (jMax > prevJMax) {
-      if (xPrev >= 0 && xPrev < n) {
-        let x = xPrev + 1;
-        let y = x - k;
-        const xLimit = n < mk ? n : mk;
-        while (x < xLimit && a[x] === b[y]) {
-          x++;
-          y++;
-        }
-        slab[cIdx] = x;
-      } else {
-        slab[cIdx] = -1;
-      }
-    }
+      const off = slabPos - jMin;
+      rowBuf[d] = slab;
+      rowOff[d] = off;
+      rowJMin[d] = jMin;
+      rowJMax[d] = jMax;
+      slabPos += need;
 
-    if (d >= absDelta && ((d - delta) & 1) === 0 && slab[off + ((delta + d) >> 1)] === n) {
-      finalD = d;
-      break;
+      let k = 2 * jMin - d;
+      let mk = m + k;
+      let xPrev = jMin > prevJMin ? prevBuf[prevOff + jMin - 1] : -2;
+      const jEnd = jMax < prevJMax ? jMax : prevJMax;
+      const pEnd = prevOff + jEnd;
+      let cIdx = off + jMin;
+      for (let pIdx = prevOff + jMin; pIdx <= pEnd; pIdx++, cIdx++, k += 2, mk += 2) {
+        const xIns = prevBuf[pIdx];
+        const cd = xPrev >= 0 && xPrev < n ? xPrev + 1 : -1;
+        const ci = xIns >= 0 && xIns <= mk ? xIns : -1;
+        xPrev = xIns;
+        let x = cd >= ci ? cd : ci;
+        if (x >= 0) {
+          let y = x - k;
+          const xLimit = n < mk ? n : mk;
+          while (x < xLimit && a[x] === b[y]) {
+            x++;
+            y++;
+          }
+          slab[cIdx] = x;
+        } else {
+          slab[cIdx] = -1;
+        }
+      }
+      if (jMax > prevJMax) {
+        if (xPrev >= 0 && xPrev < n) {
+          let x = xPrev + 1;
+          let y = x - k;
+          const xLimit = n < mk ? n : mk;
+          while (x < xLimit && a[x] === b[y]) {
+            x++;
+            y++;
+          }
+          slab[cIdx] = x;
+        } else {
+          slab[cIdx] = -1;
+        }
+      }
+
+      if (d >= absDelta && ((d - delta) & 1) === 0 && slab[off + ((delta + d) >> 1)] === n) {
+        finalD = d;
+        break;
+      }
+      prevJMin = jMin;
+      prevJMax = jMax;
+      prevBuf = slab;
+      prevOff = off;
     }
-    prevJMin = jMin;
-    prevJMax = jMax;
-    prevBuf = slab;
-    prevOff = off;
   }
   if (finalD < 0) throw new Error('makefun-diff: the search ended without reaching both ends');
 
   let chg = new Int32Array(256);
   let numChg = 0;
-  let curDels = 0;
-  let curIns = 0;
   let deleted = 0;
   let inserted = 0;
+  let nextA = origN;
+  let nextB = origM;
   let d = finalD;
   let k = delta;
   let x = n;
@@ -363,46 +392,75 @@ function editRuns32(a, b) {
     }
     const byDeletion = candDel >= candIns;
     const xPre = byDeletion ? candDel : candIns;
-    if (x - xPre > 0 && (curDels | curIns) !== 0) {
+    for (let rx = x - 1, ry = x - 1 - k; rx >= xPre; rx--, ry--) {
+      const oa = aMap[rx];
+      const ob = bMap[ry];
+      const dels = nextA - oa - 1;
+      const ins = nextB - ob - 1;
+      if ((dels | ins) !== 0) {
+        if (numChg * 4 === chg.length) {
+          const bigger = new Int32Array(chg.length * 2);
+          bigger.set(chg);
+          chg = bigger;
+        }
+        const w = numChg * 4;
+        chg[w] = oa + 1;
+        chg[w + 1] = ob + 1;
+        chg[w + 2] = dels;
+        chg[w + 3] = ins;
+        numChg++;
+        deleted += dels;
+        inserted += ins;
+      }
+      nextA = oa;
+      nextB = ob;
+    }
+    if (byDeletion) {
+      k = k - 1;
+      x = xPre - 1;
+    } else {
+      k = k + 1;
+      x = xPre;
+    }
+    d--;
+  }
+  for (let rx = x - 1; rx >= 0; rx--) {
+    const oa = aMap[rx];
+    const ob = bMap[rx];
+    const dels = nextA - oa - 1;
+    const ins = nextB - ob - 1;
+    if ((dels | ins) !== 0) {
       if (numChg * 4 === chg.length) {
         const bigger = new Int32Array(chg.length * 2);
         bigger.set(chg);
         chg = bigger;
       }
       const w = numChg * 4;
-      chg[w] = x;
-      chg[w + 1] = x - k;
-      chg[w + 2] = curDels;
-      chg[w + 3] = curIns;
+      chg[w] = oa + 1;
+      chg[w + 1] = ob + 1;
+      chg[w + 2] = dels;
+      chg[w + 3] = ins;
       numChg++;
-      curDels = 0;
-      curIns = 0;
+      deleted += dels;
+      inserted += ins;
     }
-    if (byDeletion) {
-      curDels++;
-      deleted++;
-      k = k - 1;
-      x = xPre - 1;
-    } else {
-      curIns++;
-      inserted++;
-      k = k + 1;
-      x = xPre;
-    }
-    d--;
+    nextA = oa;
+    nextB = ob;
   }
-  if ((curDels | curIns) !== 0) {
+  if ((nextA | nextB) !== 0) {
     if (numChg * 4 === chg.length) {
       const bigger = new Int32Array(chg.length * 2);
       bigger.set(chg);
       chg = bigger;
     }
     const w = numChg * 4;
-    chg[w] = x;
-    chg[w + 1] = x - k;
-    chg[w + 2] = curDels;
-    chg[w + 3] = curIns;
+    chg[w] = 0;
+    chg[w + 1] = 0;
+    chg[w + 2] = nextA;
+    chg[w + 3] = nextB;
     numChg++;
+    deleted += nextA;
+    inserted += nextB;
   }
   return { chg, numChg, deleted, inserted };
 }
@@ -522,15 +580,15 @@ export function run(input) {
   // and a line the Map does not hold gets the absent sentinel (0xFFFF in
   // 16-bit mode when na < 65535, else -1). Only one side can hold the
   // sentinel, so it never compares equal to anything on the other side.
-  const use16 = na < SENT16;
+  const use16 = na < SENT16 && nb < SENT16;
   const ids = new Map();
   let nextId = 0;
-  const aId = use16 ? new Uint16Array(na) : new Int32Array(na);
-  const bId = use16 ? new Uint16Array(nb) : new Int32Array(nb);
   const miss = use16 ? SENT16 : -1;
   const aLast = oldNoNL ? na - 1 : na;
   const bLast = newNoNL ? nb - 1 : nb;
+  let aRed, bRed, aMap, bMap, aLen = 0, bLen = 0;
   if (na <= nb) {
+    const aId = use16 ? new Uint16Array(na) : new Int32Array(na);
     const firstPos = use16 ? new Uint16Array(na) : new Int32Array(na);
     for (let i = 0; i < aLast; i++) {
       const line = aMid[i];
@@ -553,30 +611,58 @@ export function run(input) {
       }
       aId[na - 1] = id;
     }
+    const seen = new Uint8Array(nextId);
+    bRed = use16 ? new Uint16Array(nb) : new Int32Array(nb);
+    bMap = use16 ? new Uint16Array(nb) : new Int32Array(nb);
     let shift = 0;
+    let prevBId = miss;
     for (let i = 0; i < bLast; i++) {
       const line = bMid[i];
       const j = i + shift;
+      let id;
       if (j >= 0 && j < aLast && line === aMid[j]) {
-        bId[i] = aId[j];
+        id = aId[j];
       } else if (i > 0 && line === bMid[i - 1]) {
-        bId[i] = bId[i - 1];
+        id = prevBId;
       } else {
-        const id = ids.get(line);
-        if (id === undefined) {
-          bId[i] = miss;
+        const found = ids.get(line);
+        if (found === undefined) {
+          id = miss;
         } else {
-          bId[i] = id;
+          id = found;
           const fp = firstPos[id];
           if (fp !== miss) shift = fp - i;
         }
       }
+      prevBId = id;
+      if (id !== miss) {
+        seen[id] = 1;
+        bRed[bLen] = id;
+        bMap[bLen] = i;
+        bLen++;
+      }
     }
     if (newNoNL) {
       const id = ids.get(`\n${bMid[nb - 1]}`);
-      bId[nb - 1] = id === undefined ? miss : id;
+      if (id !== undefined) {
+        seen[id] = 1;
+        bRed[bLen] = id;
+        bMap[bLen] = nb - 1;
+        bLen++;
+      }
+    }
+    aRed = aId;
+    aMap = use16 ? new Uint16Array(na) : new Int32Array(na);
+    for (let i = 0; i < na; i++) {
+      const id = aId[i];
+      if (seen[id]) {
+        aRed[aLen] = id;
+        aMap[aLen] = i;
+        aLen++;
+      }
     }
   } else {
+    const bId = use16 ? new Uint16Array(nb) : new Int32Array(nb);
     const firstPos = use16 ? new Uint16Array(nb) : new Int32Array(nb);
     for (let i = 0; i < bLast; i++) {
       const line = bMid[i];
@@ -599,40 +685,61 @@ export function run(input) {
       }
       bId[nb - 1] = id;
     }
+    const seen = new Uint8Array(nextId);
+    aRed = use16 ? new Uint16Array(na) : new Int32Array(na);
+    aMap = use16 ? new Uint16Array(na) : new Int32Array(na);
     let shift = 0;
+    let prevAId = miss;
     for (let i = 0; i < aLast; i++) {
       const line = aMid[i];
       const j = i + shift;
+      let id;
       if (j >= 0 && j < bLast && line === bMid[j]) {
-        aId[i] = bId[j];
+        id = bId[j];
       } else if (i > 0 && line === aMid[i - 1]) {
-        aId[i] = aId[i - 1];
+        id = prevAId;
       } else {
-        const id = ids.get(line);
-        if (id === undefined) {
-          aId[i] = miss;
+        const found = ids.get(line);
+        if (found === undefined) {
+          id = miss;
         } else {
-          aId[i] = id;
+          id = found;
           const fp = firstPos[id];
           if (fp !== miss) shift = fp - i;
         }
       }
+      prevAId = id;
+      if (id !== miss) {
+        seen[id] = 1;
+        aRed[aLen] = id;
+        aMap[aLen] = i;
+        aLen++;
+      }
     }
     if (oldNoNL) {
       const id = ids.get(`\n${aMid[na - 1]}`);
-      aId[na - 1] = id === undefined ? miss : id;
+      if (id !== undefined) {
+        seen[id] = 1;
+        aRed[aLen] = id;
+        aMap[aLen] = na - 1;
+        aLen++;
+      }
+    }
+    bRed = bId;
+    bMap = use16 ? new Uint16Array(nb) : new Int32Array(nb);
+    for (let i = 0; i < nb; i++) {
+      const id = bId[i];
+      if (seen[id]) {
+        bRed[bLen] = id;
+        bMap[bLen] = i;
+        bLen++;
+      }
     }
   }
 
-  // The common prefix, then the common suffix of what is left (on ids).
-  let prefix = 0;
-  while (prefix < na && prefix < nb && aId[prefix] === bId[prefix]) prefix++;
-  let suffix = 0;
-  while (suffix < na - prefix && suffix < nb - prefix && aId[na - 1 - suffix] === bId[nb - 1 - suffix]) suffix++;
-
-  const aSub = aId.subarray(prefix, na - suffix);
-  const bSub = bId.subarray(prefix, nb - suffix);
-  const res = use16 ? editRuns16(aSub, bSub) : editRuns32(aSub, bSub);
+  const aSub = aRed.subarray(0, aLen);
+  const bSub = bRed.subarray(0, bLen);
+  const res = use16 ? editRuns16(aSub, bSub, aMap, bMap, na, nb) : editRuns32(aSub, bSub, aMap, bMap, na, nb);
   const chg = res.chg;
   const numChg = res.numChg;
   const deleted = res.deleted;
@@ -643,7 +750,7 @@ export function run(input) {
   // to front and write the patch straight out: no per-change objects and no
   // per-hunk arrays. A hunk takes every block that starts at most
   // 2 * CONTEXT kept lines after the one before it ends.
-  const base = prefixLines + prefix;
+  const base = prefixLines;
   const lastB = numChg - 1;
   // A printed line needs the "%" marker exactly when it is its file's last
   // line AND that file has no trailing newline. That line may sit in the
