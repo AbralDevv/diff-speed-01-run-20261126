@@ -8,17 +8,24 @@
 // makefun-diff patch format, byte for byte.
 //
 // Speed comes from these things, all of them exact:
-//   1. Interning: every distinct line becomes a small integer once per
-//      run() call (one Map, local to the call, never cached between
-//      cases). The hot Myers loop then compares integers, not strings.
-//   2. Typed-array Myers in compressed diagonal space: j = (k + d) / 2,
+//   1. String-level prefix/suffix trimming (4096-char chunked comparison
+//      aligned to line boundaries) before tokenizing or interning, plus an
+//      O(n) zero-allocation fast path for identical texts.
+//   2. Single-side interning: every distinct line on the shorter side
+//      becomes a small integer once per run() call (one Map, local to the
+//      call, never cached between cases); the other side is read-only with
+//      a sentinel for absent lines. The hot Myers loop compares integers,
+//      not strings.
+//   3. Typed-array Myers in compressed diagonal space: j = (k + d) / 2,
 //      so row d holds d + 1 slots instead of 2 * d + 1, and every slot
 //      is written, so no fill(-1) is needed. Rows are carved out of flat
-//      Int32Array slabs that are never copied or grown.
-//   3. Exact diagonal range k in [-m, n] (a point of the grid can never
-//      lie outside it), never a heuristic prune.
-//   4. Prefix/suffix trimming on ids before the search, so the search
-//      only covers the lines that can actually change.
+//      adaptive slabs (Uint16Array when n < 65535 with 0xFFFF sentinel,
+//      Int32Array fallback when n >= 65535) that are never copied or grown.
+//   4. Exact diagonal range k in [-m, n] (a point of the grid can never
+//      lie outside it), peeled edge diagonals, post-row completion check,
+//      never a heuristic prune.
+//   5. Fused backtrace straight into a flat Int32Array of change blocks
+//      and streamed hunk formatting without intermediate objects.
 //
 // No caching between cases, no sleep, no async, no I/O, no randomness:
 // run() is pure and deterministic.
@@ -26,8 +33,12 @@
 const CONTEXT = 3;
 const FORMAT = 'makefun-diff/1';
 
-/** Slab size in ints (1 MiB) for the trace rows. */
-const SLAB = 262144;
+/** Adaptive slab bounds for trace rows (uint16s for 16-bit path, int32s for 32-bit fallback). */
+const SLAB16_INIT = 65536;
+const SLAB16_MAX = 2097152;
+const SLAB32_INIT = 65536;
+const SLAB32_MAX = 1048576;
+const SENT16 = 0xFFFF;
 
 /**
  * A text's lines, each WITHOUT its "\n": split on the one separator the
@@ -42,22 +53,16 @@ function tokenize(text) {
 }
 
 /**
- * The runs of the edit script of a into b (both Int32Array of line ids):
- * [{ kind, count }], in order. This is makefun-diff's editRuns, with the
- * same tie-break and the same edge rules, re-expressed on integers:
- * for d = 0, 1, 2, ... and each diagonal k = x - y from -d to d in steps
- * of 2, the furthest point on k is one old line past the (d-1)-point on
- * k-1 (deletion) or one new line past the (d-1)-point on k+1 (insertion),
- * whichever reaches further into the old text, deletion on a tie; a move
- * past either text's end is no candidate; no edge diagonal is pruned.
- * The first path to reach both ends is the script.
+ * Exact Myers search for n < 65535 using Uint16Array slabs (sentinel 0xFFFF).
  *
- * Diagonal k is stored at j = (k + d) >> 1, so a row is indexed 0..d with
- * no odd slots, and only the diagonals that can hold a grid point
- * (-m <= k <= n) are stored: jMin..jMax. Every stored slot is written
- * exactly once, so a row needs no fill(-1).
+ * Diagonal k is stored at j = (k + d) >> 1, restricted to the exact grid range
+ * -m <= k <= n (jMin..jMax). Because valid x <= n < 65535, xPrev < n and
+ * xIns <= xLimit (where xLimit = min(n, m + k) <= n < 65535) simultaneously
+ * check reachability and bounds in one comparison each. The right edge
+ * jMax > prevJMax is peeled so the inner loop reads prevBuf unconditionally,
+ * and completion on k = n - m is checked once per row.
  */
-function editRuns(a, b) {
+function editRuns16(a, b) {
   const n = a.length;
   const m = b.length;
   if (n === 0 && m === 0) return { chg: new Int32Array(0), numChg: 0, deleted: 0, inserted: 0 };
@@ -65,14 +70,14 @@ function editRuns(a, b) {
   if (m === 0) return { chg: Int32Array.of(0, 0, n, 0), numChg: 1, deleted: n, inserted: 0 };
 
   const delta = n - m;
+  const absDelta = delta < 0 ? -delta : delta;
 
-  // Row 0: the snake from (0, 0) (empty in practice, run() has trimmed the
-  // common prefix already, but it is exact for any input).
   const rowBuf = [];
   const rowOff = [];
   const rowJMin = [];
   const rowJMax = [];
-  let slab = new Int32Array(SLAB);
+  let slabCap = SLAB16_INIT;
+  let slab = new Uint16Array(slabCap);
   let slabPos = 0;
   let v0 = 0;
   while (v0 < n && v0 < m && a[v0] === b[v0]) v0++;
@@ -85,19 +90,18 @@ function editRuns(a, b) {
   if (v0 === n && v0 === m) return { chg: new Int32Array(0), numChg: 0, deleted: 0, inserted: 0 };
 
   let finalD = -1;
-  let finalK = 0;
   let prevJMin = 0;
   let prevJMax = 0;
   let prevBuf = slab;
   let prevOff = 0;
 
-  outer: for (let d = 1; d <= n + m; d++) {
-    // Exact valid diagonal range: k in [-m, n] maps to j in [jMin, jMax].
+  for (let d = 1; d <= n + m; d++) {
     const jMin = d > m ? ((d - m + 1) >> 1) : 0;
     const jMax = d > n ? ((d + n) >> 1) : d;
     const need = jMax - jMin + 1;
     if (slabPos + need > slab.length) {
-      slab = new Int32Array(need > SLAB ? need : SLAB);
+      if (slabCap < SLAB16_MAX) slabCap <<= 1;
+      slab = new Uint16Array(need > slabCap ? need : slabCap);
       slabPos = 0;
     }
     const off = slabPos - jMin;
@@ -108,39 +112,47 @@ function editRuns(a, b) {
     slabPos += need;
 
     let k = 2 * jMin - d;
-    // prev[j - 1] carried across iterations: it is prev[j] read as the
-    // insertion candidate one step earlier, so only one load per diagonal.
-    let xPrev = jMin - 1 >= prevJMin && jMin - 1 <= prevJMax ? prevBuf[prevOff + jMin - 1] : -2;
-    for (let j = jMin; j <= jMax; j++, k += 2) {
-      // Deletion: one old line past the (d-1)-point on diagonal k-1.
-      let candDel = -1;
-      if (xPrev >= 0 && xPrev < n) candDel = xPrev + 1;
-      // Insertion: the (d-1)-point on diagonal k+1, whose new line must exist.
-      const xIns = j <= prevJMax ? prevBuf[prevOff + j] : -2;
-      let candIns = -1;
-      const mk = m + k;
-      if (xIns >= 0 && xIns <= mk) candIns = xIns;
-      xPrev = xIns;
-      if (candDel < 0 && candIns < 0) {
-        slab[off + j] = -1;
-        continue;
-      }
-      // Deletion wins the tie: candDel >= candIns is exactly
-      // byDeletion >= byInsertion in the baseline (both are the
-      // pre-snake old-line count; deletion's is one past its source).
-      let x = candDel >= candIns ? candDel : candIns;
-      let y = x - k;
+    let mk = m + k;
+    let xPrev = jMin > prevJMin ? prevBuf[prevOff + jMin - 1] : SENT16;
+    const jEnd = jMax < prevJMax ? jMax : prevJMax;
+    const pEnd = prevOff + jEnd;
+    let cIdx = off + jMin;
+    for (let pIdx = prevOff + jMin; pIdx <= pEnd; pIdx++, cIdx++, k += 2, mk += 2) {
+      const xIns = prevBuf[pIdx];
       const xLimit = n < mk ? n : mk;
-      while (x < xLimit && a[x] === b[y]) {
-        x++;
-        y++;
+      const cd = xPrev < n ? xPrev + 1 : -1;
+      const ci = xIns <= xLimit ? xIns : -1;
+      xPrev = xIns;
+      let x = cd >= ci ? cd : ci;
+      if (x >= 0) {
+        let y = x - k;
+        while (x < xLimit && a[x] === b[y]) {
+          x++;
+          y++;
+        }
+        slab[cIdx] = x;
+      } else {
+        slab[cIdx] = SENT16;
       }
-      slab[off + j] = x;
-      if (k === delta && x === n) {
-        finalD = d;
-        finalK = k;
-        break outer;
+    }
+    if (jMax > prevJMax) {
+      if (xPrev < n) {
+        let x = xPrev + 1;
+        let y = x - k;
+        const xLimit = n < mk ? n : mk;
+        while (x < xLimit && a[x] === b[y]) {
+          x++;
+          y++;
+        }
+        slab[cIdx] = x;
+      } else {
+        slab[cIdx] = SENT16;
       }
+    }
+
+    if (d >= absDelta && ((d - delta) & 1) === 0 && slab[off + ((delta + d) >> 1)] === n) {
+      finalD = d;
+      break;
     }
     prevJMin = jMin;
     prevJMax = jMax;
@@ -149,11 +161,6 @@ function editRuns(a, b) {
   }
   if (finalD < 0) throw new Error('makefun-diff: the search ended without reaching both ends');
 
-  // Reconstruct backwards from (finalD, finalK): at each d, recompute the
-  // move the forward pass chose (same rule, same snapshots). A run of edits
-  // between two snakes is one block (o, p, dels, ins): it starts at old line
-  // o and new line p and deletes/inserts that many lines. Blocks come out
-  // last-first, so they are stored last-first and read back to front.
   let chg = new Int32Array(256);
   let numChg = 0;
   let curDels = 0;
@@ -161,7 +168,182 @@ function editRuns(a, b) {
   let deleted = 0;
   let inserted = 0;
   let d = finalD;
-  let k = finalK;
+  let k = delta;
+  let x = n;
+  while (d > 0) {
+    const pjMin = rowJMin[d - 1];
+    const pjMax = rowJMax[d - 1];
+    const pBuf = rowBuf[d - 1];
+    const pOff = rowOff[d - 1];
+    const j = (k + d) >> 1;
+    let candDel = -1;
+    if (j - 1 >= pjMin && j - 1 <= pjMax) {
+      const xDel = pBuf[pOff + j - 1];
+      if (xDel < n) candDel = xDel + 1;
+    }
+    let candIns = -1;
+    if (j >= pjMin && j <= pjMax) {
+      const xIns = pBuf[pOff + j];
+      const mk = m + k;
+      const xLimit = n < mk ? n : mk;
+      if (xIns <= xLimit) candIns = xIns;
+    }
+    const byDeletion = candDel >= candIns;
+    const xPre = byDeletion ? candDel : candIns;
+    if (x - xPre > 0 && (curDels | curIns) !== 0) {
+      if (numChg * 4 === chg.length) {
+        const bigger = new Int32Array(chg.length * 2);
+        bigger.set(chg);
+        chg = bigger;
+      }
+      const w = numChg * 4;
+      chg[w] = x;
+      chg[w + 1] = x - k;
+      chg[w + 2] = curDels;
+      chg[w + 3] = curIns;
+      numChg++;
+      curDels = 0;
+      curIns = 0;
+    }
+    if (byDeletion) {
+      curDels++;
+      deleted++;
+      k = k - 1;
+      x = xPre - 1;
+    } else {
+      curIns++;
+      inserted++;
+      k = k + 1;
+      x = xPre;
+    }
+    d--;
+  }
+  if ((curDels | curIns) !== 0) {
+    if (numChg * 4 === chg.length) {
+      const bigger = new Int32Array(chg.length * 2);
+      bigger.set(chg);
+      chg = bigger;
+    }
+    const w = numChg * 4;
+    chg[w] = x;
+    chg[w + 1] = x - k;
+    chg[w + 2] = curDels;
+    chg[w + 3] = curIns;
+    numChg++;
+  }
+  return { chg, numChg, deleted, inserted };
+}
+
+/**
+ * Exact Myers search fallback for n >= 65535 using Int32Array slabs (sentinel -1).
+ */
+function editRuns32(a, b) {
+  const n = a.length;
+  const m = b.length;
+  if (n === 0 && m === 0) return { chg: new Int32Array(0), numChg: 0, deleted: 0, inserted: 0 };
+  if (n === 0) return { chg: Int32Array.of(0, 0, 0, m), numChg: 1, deleted: 0, inserted: m };
+  if (m === 0) return { chg: Int32Array.of(0, 0, n, 0), numChg: 1, deleted: n, inserted: 0 };
+
+  const delta = n - m;
+  const absDelta = delta < 0 ? -delta : delta;
+
+  const rowBuf = [];
+  const rowOff = [];
+  const rowJMin = [];
+  const rowJMax = [];
+  let slabCap = SLAB32_INIT;
+  let slab = new Int32Array(slabCap);
+  let slabPos = 0;
+  let v0 = 0;
+  while (v0 < n && v0 < m && a[v0] === b[v0]) v0++;
+  rowBuf[0] = slab;
+  rowOff[0] = 0;
+  rowJMin[0] = 0;
+  rowJMax[0] = 0;
+  slab[0] = v0;
+  slabPos = 1;
+  if (v0 === n && v0 === m) return { chg: new Int32Array(0), numChg: 0, deleted: 0, inserted: 0 };
+
+  let finalD = -1;
+  let prevJMin = 0;
+  let prevJMax = 0;
+  let prevBuf = slab;
+  let prevOff = 0;
+
+  for (let d = 1; d <= n + m; d++) {
+    const jMin = d > m ? ((d - m + 1) >> 1) : 0;
+    const jMax = d > n ? ((d + n) >> 1) : d;
+    const need = jMax - jMin + 1;
+    if (slabPos + need > slab.length) {
+      if (slabCap < SLAB32_MAX) slabCap <<= 1;
+      slab = new Int32Array(need > slabCap ? need : slabCap);
+      slabPos = 0;
+    }
+    const off = slabPos - jMin;
+    rowBuf[d] = slab;
+    rowOff[d] = off;
+    rowJMin[d] = jMin;
+    rowJMax[d] = jMax;
+    slabPos += need;
+
+    let k = 2 * jMin - d;
+    let mk = m + k;
+    let xPrev = jMin > prevJMin ? prevBuf[prevOff + jMin - 1] : -2;
+    const jEnd = jMax < prevJMax ? jMax : prevJMax;
+    const pEnd = prevOff + jEnd;
+    let cIdx = off + jMin;
+    for (let pIdx = prevOff + jMin; pIdx <= pEnd; pIdx++, cIdx++, k += 2, mk += 2) {
+      const xIns = prevBuf[pIdx];
+      const cd = xPrev >= 0 && xPrev < n ? xPrev + 1 : -1;
+      const ci = xIns >= 0 && xIns <= mk ? xIns : -1;
+      xPrev = xIns;
+      let x = cd >= ci ? cd : ci;
+      if (x >= 0) {
+        let y = x - k;
+        const xLimit = n < mk ? n : mk;
+        while (x < xLimit && a[x] === b[y]) {
+          x++;
+          y++;
+        }
+        slab[cIdx] = x;
+      } else {
+        slab[cIdx] = -1;
+      }
+    }
+    if (jMax > prevJMax) {
+      if (xPrev >= 0 && xPrev < n) {
+        let x = xPrev + 1;
+        let y = x - k;
+        const xLimit = n < mk ? n : mk;
+        while (x < xLimit && a[x] === b[y]) {
+          x++;
+          y++;
+        }
+        slab[cIdx] = x;
+      } else {
+        slab[cIdx] = -1;
+      }
+    }
+
+    if (d >= absDelta && ((d - delta) & 1) === 0 && slab[off + ((delta + d) >> 1)] === n) {
+      finalD = d;
+      break;
+    }
+    prevJMin = jMin;
+    prevJMax = jMax;
+    prevBuf = slab;
+    prevOff = off;
+  }
+  if (finalD < 0) throw new Error('makefun-diff: the search ended without reaching both ends');
+
+  let chg = new Int32Array(256);
+  let numChg = 0;
+  let curDels = 0;
+  let curIns = 0;
+  let deleted = 0;
+  let inserted = 0;
+  let d = finalD;
+  let k = delta;
   let x = n;
   while (d > 0) {
     const pjMin = rowJMin[d - 1];
@@ -307,13 +489,12 @@ export function run(input) {
   const oldNoNL = oldTail === oLen && oLen > prefixEnd && oldStr.charCodeAt(oLen - 1) !== 10;
   const newNoNL = newTail === nLen && nLen > prefixEnd && newStr.charCodeAt(nLen - 1) !== 10;
 
-  // The lines the patch may print: the middle, plus at most CONTEXT lines
-  // from each side (a hunk reaches no further than that). a[global] is
-  // aAll[global + aOff].
+  // At most CONTEXT untouched lines immediately before and after the middle
+  // (a hunk reaches no further than that), kept separately so aMid is never copied.
   const aBefore = [];
   let qb = prefixEnd;
   while (aBefore.length < CONTEXT && qb > 0) {
-    const st = oldStr.lastIndexOf('\n', qb - 2) + 1;
+    const st = qb <= 1 ? 0 : oldStr.lastIndexOf('\n', qb - 2) + 1;
     aBefore.push(oldStr.slice(st, qb - 1));
     qb = st;
   }
@@ -329,8 +510,8 @@ export function run(input) {
     aAfter.push(oldStr.slice(qa, nl));
     qa = nl + 1;
   }
-  const a = aBefore.concat(aMid, aAfter);
-  const aOff = aBefore.length - prefixLines;
+  const aBeforeBase = prefixLines - aBefore.length;
+  const aMidEnd = prefixLines + na;
 
   // Intern both texts with one Map local to this call: equal lines get
   // equal ids, different lines different ids, so id equality is line
@@ -338,20 +519,24 @@ export function run(input) {
   // keyed by its own text, and the file's last line, when it has none, by
   // "\n" + its text, a key no terminated line can have.
   // The Map is built on the SHORTER side only: the other side is read-only,
-  // and a line the Map does not hold gets -1. Only one side can hold -1,
-  // so -1 never compares equal to anything, which is exactly right.
+  // and a line the Map does not hold gets the absent sentinel (0xFFFF in
+  // 16-bit mode when na < 65535, else -1). Only one side can hold the
+  // sentinel, so it never compares equal to anything on the other side.
+  const use16 = na < SENT16;
   const ids = new Map();
   let nextId = 0;
-  const aId = new Int32Array(na);
-  const bId = new Int32Array(nb);
+  const aId = use16 ? new Uint16Array(na) : new Int32Array(na);
+  const bId = use16 ? new Uint16Array(nb) : new Int32Array(nb);
+  const miss = use16 ? SENT16 : -1;
   const aLast = oldNoNL ? na - 1 : na;
   const bLast = newNoNL ? nb - 1 : nb;
   if (na <= nb) {
     for (let i = 0; i < aLast; i++) {
-      let id = ids.get(aMid[i]);
+      const line = aMid[i];
+      let id = ids.get(line);
       if (id === undefined) {
         id = nextId++;
-        ids.set(aMid[i], id);
+        ids.set(line, id);
       }
       aId[i] = id;
     }
@@ -366,18 +551,19 @@ export function run(input) {
     }
     for (let i = 0; i < bLast; i++) {
       const id = ids.get(bMid[i]);
-      bId[i] = id === undefined ? -1 : id;
+      bId[i] = id === undefined ? miss : id;
     }
     if (newNoNL) {
       const id = ids.get(`\n${bMid[nb - 1]}`);
-      bId[nb - 1] = id === undefined ? -1 : id;
+      bId[nb - 1] = id === undefined ? miss : id;
     }
   } else {
     for (let i = 0; i < bLast; i++) {
-      let id = ids.get(bMid[i]);
+      const line = bMid[i];
+      let id = ids.get(line);
       if (id === undefined) {
         id = nextId++;
-        ids.set(bMid[i], id);
+        ids.set(line, id);
       }
       bId[i] = id;
     }
@@ -392,11 +578,11 @@ export function run(input) {
     }
     for (let i = 0; i < aLast; i++) {
       const id = ids.get(aMid[i]);
-      aId[i] = id === undefined ? -1 : id;
+      aId[i] = id === undefined ? miss : id;
     }
     if (oldNoNL) {
       const id = ids.get(`\n${aMid[na - 1]}`);
-      aId[na - 1] = id === undefined ? -1 : id;
+      aId[na - 1] = id === undefined ? miss : id;
     }
   }
 
@@ -406,7 +592,9 @@ export function run(input) {
   let suffix = 0;
   while (suffix < na - prefix && suffix < nb - prefix && aId[na - 1 - suffix] === bId[nb - 1 - suffix]) suffix++;
 
-  const res = editRuns(aId.subarray(prefix, na - suffix), bId.subarray(prefix, nb - suffix));
+  const aSub = aId.subarray(prefix, na - suffix);
+  const bSub = bId.subarray(prefix, nb - suffix);
+  const res = use16 ? editRuns16(aSub, bSub) : editRuns32(aSub, bSub);
   const chg = res.chg;
   const numChg = res.numChg;
   const deleted = res.deleted;
@@ -460,10 +648,13 @@ export function run(input) {
       const cp = chg[wk + 1] + base;
       const cd = chg[wk + 2];
       const ci = chg[wk + 3];
-      for (; at < co; at++) out.push('=' + a[at + aOff] + (oldNoNLOut && at === n - 1 ? '\n%\n' : '\n'));
+      for (; at < co; at++) {
+        const line = at < prefixLines ? aBefore[at - aBeforeBase] : aMid[at - prefixLines];
+        out.push('=' + line + (oldNoNLOut && at === n - 1 ? '\n%\n' : '\n'));
+      }
       for (let t = 0; t < cd; t++) {
         const g = co + t;
-        out.push('-' + a[g + aOff] + (oldNoNLOut && g === n - 1 ? '\n%\n' : '\n'));
+        out.push('-' + aMid[g - prefixLines] + (oldNoNLOut && g === n - 1 ? '\n%\n' : '\n'));
       }
       for (let t = 0; t < ci; t++) {
         const g = cp + t;
@@ -471,7 +662,10 @@ export function run(input) {
       }
       at = co + cd;
     }
-    for (; at < oldEnd; at++) out.push('=' + a[at + aOff] + (oldNoNLOut && at === n - 1 ? '\n%\n' : '\n'));
+    for (; at < oldEnd; at++) {
+      const line = at < aMidEnd ? aMid[at - prefixLines] : aAfter[at - aMidEnd];
+      out.push('=' + line + (oldNoNLOut && at === n - 1 ? '\n%\n' : '\n'));
+    }
     numHunks++;
     i = j + 1;
   }

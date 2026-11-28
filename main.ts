@@ -1,7 +1,7 @@
 // diff-speed-01-run-20261126 — a faster drop-in for makefun-diff 1.0.0. The harness runs `node /bot/main.ts` (node22). It reads every case from /input/cases.json (a JSON
 // array of {id, input}), answers each one alone with run() from solve.js, and writes /output/answers.json: a JSON
 // array of the answers, one per case and in the cases' order. solve.js is this entry's own typed-array Myers
-// implementation (string-level trim, interned line ids, one flat slab of compressed diagonal rows); it returns
+// implementation (string-level trim, interned line ids, flat slabs of compressed diagonal rows); it returns
 // makefun-diff 1.0.0's answer for every input.
 // Outside a container MAKEFUN_INPUT_DIR and MAKEFUN_OUTPUT_DIR stand in for /input and /output.
 
