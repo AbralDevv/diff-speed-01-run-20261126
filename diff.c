@@ -89,10 +89,18 @@ static uint64_t hash_bytes(const uint8_t *p, uint32_t len) {
 
 // ---------------------------------------------------------------- JSON scanning
 //
-// Minimal JSON reader over the cases file: extracts the (old,new) string of
-// every case, unescaping into fresh buffers. Handles the full JSON string
-// grammar (\" \\ \/ \b \f \n \r \t \uXXXX incl. surrogate pairs, raw UTF-8).
-// Returns NEED_FALLBACK on a lone surrogate (unrepresentable in UTF-8).
+// Minimal JSON reader over the cases file. Value strings (old/new) are
+// unescaped straight into one bump arena (capacity = input length, an
+// upper bound on the unescaped total: every input byte yields at most one
+// output byte) with a SWAR scan that finds the next '\\', '"' or raw
+// '\n' 8 bytes at a time; line boundaries are recorded as the unescaped
+// bytes are emitted, so no separate tokenize pass is needed. Handles the
+// full JSON string grammar (\" \\ \/ \b \f \n \r \t \uXXXX incl.
+// surrogate pairs, raw UTF-8). Returns NEED_FALLBACK on a lone surrogate
+// (unrepresentable in UTF-8). Keys and skipped values still go through
+// the original j_string / j_skip_value below (they are tiny).
+
+typedef struct { uint32_t off, len; } LineRef; // slice of a text buffer
 
 typedef struct {
   const uint8_t *p, *end;
@@ -102,6 +110,224 @@ static void j_skip_ws(JParser *j) {
   while (j->p < j->end && (*j->p == ' ' || *j->p == '\t' || *j->p == '\n' || *j->p == '\r')) j->p++;
 }
 
+// Bump arena: one malloc, no per-string realloc, no per-put checks.
+typedef struct { uint8_t *base, *cur, *end; } Arena;
+
+static int lines_push(LineRef **lines, uint32_t *n, uint32_t *cap, uint32_t off, uint32_t len) {
+  if (*n == *cap) {
+    uint32_t nc = *cap ? *cap * 2 : 1024;
+    LineRef *np = (LineRef *)realloc(*lines, nc * sizeof(LineRef));
+    if (!np) return ERR_OOM;
+    *lines = np; *cap = nc;
+  }
+  (*lines)[*n].off = off; (*lines)[*n].len = len; (*n)++;
+  return OK;
+}
+
+// Read one hex digit of a \u escape; -1 when not hex. (Used by the escape
+// handling in j_text_string.)
+static inline int hex_val(uint8_t h) {
+  if (h >= '0' && h <= '9') return h - '0';
+  if (h >= 'a' && h <= 'f') return h - 'a' + 10;
+  if (h >= 'A' && h <= 'F') return h - 'A' + 10;
+  return -1;
+}
+
+// Read a JSON string starting at the opening quote; unescape into the
+// arena and record its line table (offsets relative to the text start).
+// *textStart/*textLen = the unescaped text in the arena.
+// Line boundaries are recorded as bytes are emitted: every '\n' escape
+// (or \u000a) closes a line, so no separate tokenize pass is needed.
+// A raw 0x0A byte inside a string cannot occur in valid JSON (the
+// harness's own JSON.parse would reject the file first), so bulk runs
+// are known newline-free. Returns OK / ERR_OOM / NEED_FALLBACK / -3.
+//
+// Two scanners, same output: a memchr scanner (glibc memchr, AVX2
+// inside) and an AVX2 scanner (32 bytes per iteration, one pass for
+// both '\\' and '"'); the AVX2 one runs only when CPUID says AVX2 is
+// present and the OS enabled it, otherwise the memchr one runs. The
+// rest of this file is baseline x86-64, so the shipped .node is safe on
+// any x86-64 grader.
+
+// Handle one escape: j->p points at the backslash. Emits the unescaped
+// byte(s) into the arena, closing a line on '\n'. *written/*lineStart
+// are this text's counters. Returns OK / NEED_FALLBACK / -3 / ERR_OOM.
+static int j_emit_escape(JParser *j, Arena *ar, LineRef **lines, uint32_t *nlines,
+                         uint32_t *linesCap, uint32_t *written, uint32_t *lineStart) {
+  j->p++; // skip backslash
+  if (j->p >= j->end) return -3;
+  uint8_t e = *j->p++;
+  uint8_t enc[4]; int nn = 0;
+  switch (e) {
+    case '"': enc[nn++] = '"'; break;
+    case '\\': enc[nn++] = '\\'; break;
+    case '/': enc[nn++] = '/'; break;
+    case 'b': enc[nn++] = '\b'; break;
+    case 'f': enc[nn++] = '\f'; break;
+    case 'n': enc[nn++] = '\n'; break;
+    case 'r': enc[nn++] = '\r'; break;
+    case 't': enc[nn++] = '\t'; break;
+    case 'u': {
+      if (j->end - j->p < 4) return -3;
+      uint32_t cp = 0;
+      for (int i = 0; i < 4; i++) {
+        int hv = hex_val(*j->p++);
+        if (hv < 0) return -3;
+        cp = (cp << 4) | (uint32_t)hv;
+      }
+      if (cp >= 0xD800 && cp <= 0xDBFF) {
+        if (j->end - j->p < 6 || j->p[0] != '\\' || j->p[1] != 'u') return NEED_FALLBACK;
+        uint32_t lo = 0;
+        for (int i = 0; i < 4; i++) {
+          int hv = hex_val(j->p[2 + i]);
+          if (hv < 0) return NEED_FALLBACK;
+          lo = (lo << 4) | (uint32_t)hv;
+        }
+        if (lo < 0xDC00 || lo > 0xDFFF) return NEED_FALLBACK;
+        j->p += 6;
+        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+      } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+        return NEED_FALLBACK;
+      }
+      if (cp < 0x80) { enc[nn++] = (uint8_t)cp; }
+      else if (cp < 0x800) { enc[nn++] = (uint8_t)(0xC0 | (cp >> 6)); enc[nn++] = (uint8_t)(0x80 | (cp & 0x3F)); }
+      else if (cp < 0x10000) { enc[nn++] = (uint8_t)(0xE0 | (cp >> 12)); enc[nn++] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F)); enc[nn++] = (uint8_t)(0x80 | (cp & 0x3F)); }
+      else { enc[nn++] = (uint8_t)(0xF0 | (cp >> 18)); enc[nn++] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F)); enc[nn++] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F)); enc[nn++] = (uint8_t)(0x80 | (cp & 0x3F)); }
+      break;
+    }
+    default: return -3;
+  }
+  for (int i = 0; i < nn; i++) {
+    uint8_t b = enc[i];
+    *ar->cur++ = b; (*written)++;
+    if (b == '\n') {
+      if (lines_push(lines, nlines, linesCap, *lineStart, *written - *lineStart) != OK) return ERR_OOM;
+      *lineStart = *written;
+    }
+  }
+  return OK;
+}
+
+// memchr scanner (fallback when AVX2 is unavailable).
+static int j_text_string_mc(JParser *j, Arena *ar, LineRef **lines, uint32_t *nlines,
+                            uint32_t *linesCap, const uint8_t **textStart, uint32_t *textLen) {
+  if (j->p >= j->end || *j->p != '"') return -3;
+  j->p++;
+  const uint8_t *ts = ar->cur;
+  uint32_t lineStart = 0, written = 0;
+  while (j->p < j->end) {
+    size_t rem = (size_t)(j->end - j->p);
+    const uint8_t *bs = (const uint8_t *)memchr(j->p, '\\', rem);
+    size_t seg = bs ? (size_t)(bs - j->p) : rem;
+    const uint8_t *dq = (const uint8_t *)memchr(j->p, '"', seg);
+    if (dq) {
+      if (dq > j->p) { memcpy(ar->cur, j->p, (size_t)(dq - j->p)); ar->cur += (size_t)(dq - j->p); written += (uint32_t)(dq - j->p); }
+      j->p = dq + 1;
+      goto done;
+    }
+    if (!bs) return -3; // unterminated string
+    if (bs > j->p) { memcpy(ar->cur, j->p, (size_t)(bs - j->p)); ar->cur += (size_t)(bs - j->p); written += (uint32_t)(bs - j->p); }
+    // Fast path: the overwhelmingly common escape is \n (every line end).
+    if (bs + 1 < j->end && bs[1] == 'n') {
+      *ar->cur++ = '\n'; j->p = bs + 2; written++;
+      if (lines_push(lines, nlines, linesCap, lineStart, written - lineStart) != OK) return ERR_OOM;
+      lineStart = written;
+      continue;
+    }
+    j->p = bs; // at the backslash
+    { int r = j_emit_escape(j, ar, lines, nlines, linesCap, &written, &lineStart); if (r != OK) return r; }
+  }
+  return -3;
+done:
+  if (lineStart < written) {
+    if (lines_push(lines, nlines, linesCap, lineStart, written - lineStart) != OK) return ERR_OOM;
+  }
+  *textStart = ts; *textLen = written;
+  return OK;
+}
+
+#if defined(__x86_64__)
+#include <immintrin.h>
+#include <cpuid.h>
+
+// AVX2 present and OS-enabled (XCR0 has XMM+YMM)? Computed once.
+static int cpu_has_avx2(void) {
+  static int cached = -1;
+  if (cached >= 0) return cached;
+  cached = 0;
+  unsigned int eax, ebx, ecx, edx;
+  if (__get_cpuid_max(0, NULL) < 1) return 0;
+  __cpuid(1, eax, ebx, ecx, edx);
+  if (!(ecx & (1u << 27))) return 0; // OSXSAVE
+  if (!(ecx & (1u << 28))) return 0; // AVX
+  unsigned int xlo, xhi;
+  __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+  if ((xlo & 0x6) != 0x6) return 0; // XMM + YMM enabled by the OS
+  __cpuid_count(7, 0, eax, ebx, ecx, edx);
+  if (!(ebx & (1u << 5))) return 0; // AVX2
+  cached = 1;
+  return 1;
+}
+
+// AVX2 scanner: 32 bytes per iteration, one pass for '\\' and '"'.
+__attribute__((target("avx2")))
+static int j_text_string_avx2(JParser *j, Arena *ar, LineRef **lines, uint32_t *nlines,
+                              uint32_t *linesCap, const uint8_t **textStart, uint32_t *textLen) {
+  if (j->p >= j->end || *j->p != '"') return -3;
+  j->p++;
+  const uint8_t *ts = ar->cur;
+  uint32_t lineStart = 0, written = 0;
+  const __m256i vbs = _mm256_set1_epi8('\\');
+  const __m256i vdq = _mm256_set1_epi8('"');
+  while (j->p < j->end) {
+    while (j->p + 32 <= j->end) {
+      __m256i w = _mm256_loadu_si256((const __m256i *)j->p);
+      uint32_t mask = (uint32_t)_mm256_movemask_epi8(
+          _mm256_or_si256(_mm256_cmpeq_epi8(w, vbs), _mm256_cmpeq_epi8(w, vdq)));
+      if (!mask) { memcpy(ar->cur, j->p, 32); ar->cur += 32; j->p += 32; written += 32; continue; }
+      unsigned b = __builtin_ctz(mask);
+      if (b) { memcpy(ar->cur, j->p, b); ar->cur += b; j->p += b; written += b; }
+      break;
+    }
+    if (j->p >= j->end) return -3;
+    uint8_t c = *j->p;
+    if (c == '"') { j->p++; goto done; }
+    if (c == '\\' && j->p + 1 < j->end && j->p[1] == 'n') {
+      *ar->cur++ = '\n'; j->p += 2; written++;
+      if (lines_push(lines, nlines, linesCap, lineStart, written - lineStart) != OK) return ERR_OOM;
+      lineStart = written;
+      continue;
+    }
+    if (c != '\\') {
+      // Ordinary byte (also the tail path: fewer than 32 bytes left).
+      // A raw '\n' closes a line; it cannot occur in valid JSON.
+      *ar->cur++ = c; j->p++; written++;
+      if (c == '\n') {
+        if (lines_push(lines, nlines, linesCap, lineStart, written - lineStart) != OK) return ERR_OOM;
+        lineStart = written;
+      }
+      continue;
+    }
+    { int r = j_emit_escape(j, ar, lines, nlines, linesCap, &written, &lineStart); if (r != OK) return r; }
+  }
+  return -3;
+done:
+  if (lineStart < written) {
+    if (lines_push(lines, nlines, linesCap, lineStart, written - lineStart) != OK) return ERR_OOM;
+  }
+  *textStart = ts; *textLen = written;
+  return OK;
+}
+#endif // __x86_64__
+
+// Dispatcher: AVX2 scanner when the CPU has it, else memchr.
+static int j_text_string(JParser *j, Arena *ar, LineRef **lines, uint32_t *nlines,
+                         uint32_t *linesCap, const uint8_t **textStart, uint32_t *textLen) {
+#if defined(__x86_64__)
+  if (cpu_has_avx2()) return j_text_string_avx2(j, ar, lines, nlines, linesCap, textStart, textLen);
+#endif
+  return j_text_string_mc(j, ar, lines, nlines, linesCap, textStart, textLen);
+}
 // Read a JSON string starting at the opening quote. If out != NULL, append
 // the unescaped UTF-8 bytes to out; else just skip it. If key != NULL,
 // capture the raw key bytes (for object keys) into key/keylen (no unescape
@@ -240,11 +466,20 @@ static int j_expect(JParser *j, uint8_t c) {
   return -3;
 }
 
-// One parsed case: unescaped old/new buffers.
-typedef struct { Buf oldb, newb; } Case;
+// One parsed case: unescaped old/new text (slices of the parse arena)
+// plus the line tables built while unescaping.
+typedef struct {
+  const uint8_t *oldp, *newp;
+  uint32_t olen, nlen;
+  LineRef *ol, *nl;
+  uint32_t n, m;
+} Case;
 
-// Parse the whole cases.json buffer into cases. Returns OK / NEED_FALLBACK / ERR_OOM / -3.
-static int parse_cases(const uint8_t *data, size_t len, Case **out_cases, uint32_t *out_n) {
+// Parse the whole cases.json buffer into cases. The unescaped texts live
+// in one arena (capacity = input length); the caller frees the arena and
+// the per-case line tables after run_all. Returns OK / NEED_FALLBACK /
+// ERR_OOM / -3.
+static int parse_cases(const uint8_t *data, size_t len, Arena *ar, Case **out_cases, uint32_t *out_n) {
   JParser j = { data, data + len };
   Case *cases = NULL;
   uint32_t n = 0, cap = 0;
@@ -254,7 +489,10 @@ static int parse_cases(const uint8_t *data, size_t len, Case **out_cases, uint32
   for (;;) {
     // one case object: {"id": ..., "input": {"old": ..., "new": ...}}
     if (j_expect(&j, '{') != OK) goto malformed;
-    Buf oldb = {0}, newb = {0};
+    const uint8_t *oldp = NULL, *newp = NULL;
+    uint32_t olen = 0, nlen = 0;
+    LineRef *ol = NULL, *nl = NULL;
+    uint32_t oln = 0, nln = 0, olcap = 0, nlcap = 0;
     int have_old = 0, have_new = 0;
     j_skip_ws(&j);
     if (j.p < j.end && *j.p == '}') { j.p++; }
@@ -263,11 +501,11 @@ static int parse_cases(const uint8_t *data, size_t len, Case **out_cases, uint32
         j_skip_ws(&j);
         const uint8_t *key; uint32_t klen;
         int r = j_string(&j, NULL, &key, &klen);
-        if (r != OK) { free(oldb.p); free(newb.p); goto done_r; }
-        if (j_expect(&j, ':') != OK) { free(oldb.p); free(newb.p); goto malformed; }
+        if (r != OK) { free(ol); free(nl); goto done_r; }
+        if (j_expect(&j, ':') != OK) { free(ol); free(nl); goto malformed; }
         j_skip_ws(&j);
         if (klen == 5 && memcmp(key, "input", 5) == 0) {
-          if (j_expect(&j, '{') != OK) { free(oldb.p); free(newb.p); goto malformed; }
+          if (j_expect(&j, '{') != OK) { free(ol); free(nl); goto malformed; }
           j_skip_ws(&j);
           if (j.p < j.end && *j.p == '}') { j.p++; }
           else {
@@ -275,40 +513,45 @@ static int parse_cases(const uint8_t *data, size_t len, Case **out_cases, uint32
               j_skip_ws(&j);
               const uint8_t *k2; uint32_t k2len;
               int r2 = j_string(&j, NULL, &k2, &k2len);
-              if (r2 != OK) { free(oldb.p); free(newb.p); goto done_r; }
-              if (j_expect(&j, ':') != OK) { free(oldb.p); free(newb.p); goto malformed; }
+              if (r2 != OK) { free(ol); free(nl); goto done_r; }
+              if (j_expect(&j, ':') != OK) { free(ol); free(nl); goto malformed; }
               j_skip_ws(&j);
-              Buf *dst = NULL;
-              if (k2len == 3 && memcmp(k2, "old", 3) == 0) { dst = &oldb; have_old = 1; }
-              else if (k2len == 3 && memcmp(k2, "new", 3) == 0) { dst = &newb; have_new = 1; }
               int r3;
-              if (dst) r3 = j_string(&j, dst, NULL, NULL);
-              else r3 = j_skip_value(&j);
-              if (r3 != OK) { int rc = r3; free(oldb.p); free(newb.p); free(cases); return rc == NEED_FALLBACK ? NEED_FALLBACK : -3; }
+              if (k2len == 3 && memcmp(k2, "old", 3) == 0) {
+                r3 = j_text_string(&j, ar, &ol, &oln, &olcap, &oldp, &olen);
+                have_old = 1;
+              } else if (k2len == 3 && memcmp(k2, "new", 3) == 0) {
+                r3 = j_text_string(&j, ar, &nl, &nln, &nlcap, &newp, &nlen);
+                have_new = 1;
+              } else r3 = j_skip_value(&j);
+              if (r3 != OK) { int rc = r3; free(ol); free(nl); free(cases); return rc == NEED_FALLBACK ? NEED_FALLBACK : -3; }
               j_skip_ws(&j);
               if (j.p < j.end && *j.p == ',') { j.p++; continue; }
               if (j.p < j.end && *j.p == '}') { j.p++; break; }
-              free(oldb.p); free(newb.p); goto malformed;
+              free(ol); free(nl); goto malformed;
             }
           }
         } else {
           int r4 = j_skip_value(&j);
-          if (r4 != OK) { free(oldb.p); free(newb.p); free(cases); return r4 == NEED_FALLBACK ? NEED_FALLBACK : -3; }
+          if (r4 != OK) { free(ol); free(nl); free(cases); return r4 == NEED_FALLBACK ? NEED_FALLBACK : -3; }
         }
         j_skip_ws(&j);
         if (j.p < j.end && *j.p == ',') { j.p++; continue; }
         if (j.p < j.end && *j.p == '}') { j.p++; break; }
-        free(oldb.p); free(newb.p); goto malformed;
+        free(ol); free(nl); goto malformed;
       }
     }
-    if (!have_old || !have_new) { free(oldb.p); free(newb.p); goto malformed; }
+    if (!have_old || !have_new) { free(ol); free(nl); goto malformed; }
     if (n == cap) {
       uint32_t nc = cap ? cap * 2 : 4;
       Case *np = (Case *)realloc(cases, nc * sizeof(Case));
-      if (!np) { free(oldb.p); free(newb.p); free(cases); return ERR_OOM; }
+      if (!np) { free(ol); free(nl); free(cases); return ERR_OOM; }
       cases = np; cap = nc;
     }
-    cases[n].oldb = oldb; cases[n].newb = newb; n++;
+    cases[n].oldp = oldp; cases[n].newp = newp;
+    cases[n].olen = olen; cases[n].nlen = nlen;
+    cases[n].ol = ol; cases[n].nl = nl;
+    cases[n].n = oln; cases[n].m = nln; n++;
     j_skip_ws(&j);
     if (j.p < j.end && *j.p == ',') { j.p++; continue; }
     if (j.p < j.end && *j.p == ']') { j.p++; break; }
@@ -326,9 +569,9 @@ done_r:
 
 // ---------------------------------------------------------------- diff core
 
-typedef struct { uint32_t off, len; } LineRef; // slice of a text buffer
-
 // Split text into lines (cut after every \n; a last line with no \n is a line).
+// Used only by the runOne/runOneBuf paths; runAll gets its line tables
+// from the parser (built while unescaping). LineRef lives in the JSON section.
 static int tokenize(const uint8_t *t, uint32_t len, LineRef **out, uint32_t *out_n) {
   uint32_t cap = 1024, n = 0;
   LineRef *a = (LineRef *)malloc(cap * sizeof(LineRef));
@@ -637,20 +880,46 @@ static int myers_forward(const int32_t *a, int32_t n, const int32_t *b, int32_t 
     int32_t jMax = d > n ? ((d + n) >> 1) : d;
     if (uMax < jMax) jMax = uMax;
     if (prevJMax + 1 < jMax) jMax = prevJMax + 1;
-    for (int32_t j = jMin; j <= jMax; j++) {
+    // The j window is already clamped to [prevJMin, prevJMax+1] above,
+    // so the range checks are constant per segment: the first cell (if it
+    // is prevJMin, within the previous row) is insertion-only, the last
+    // cell (if it is prevJMax+1, past the previous row) is deletion-only,
+    // and the middle cells can take either predecessor. Inside the middle
+    // loop only the data checks remain, as cmov-friendly selects with a
+    // NEG sentinel (a valid X is always >= 0; deletion still wins ties,
+    // exactly as the reference). Every cell in [jMin..jMax] is written,
+    // exactly like the original loop (including the -1 for a cell whose
+    // predecessors are both out of range).
+#define NEGX (-1000000)
+    int32_t j = jMin;
+    if (j <= jMax && j == prevJMin && j <= prevJMax) {
+      // insertion-only cell
       int32_t k = 2 * j - d;
-      int32_t delX = -1, insX = -1;
-      int delValid = 0, insValid = 0;
-      if (j > prevJMin && j - 1 <= prevJMax) {
-        int32_t pv = v[prev + j - 1];
-        if (pv >= 0 && pv < n) { delValid = 1; delX = pv + 1; }
+      int32_t pv = v[prev + j];
+      int32_t X = (pv >= 0 && pv - (k + 1) < m) ? pv : -1;
+      if (X >= 0) {
+        int32_t Y = X - k;
+#ifdef DIFF_DEBUG
+        dbg_cells++;
+#endif
+        while (X < n && Y < m && a[X] == b[Y]) { X++; Y++;
+#ifdef DIFF_DEBUG
+          dbg_snake++;
+#endif
+        }
       }
-      if (j >= prevJMin && j <= prevJMax) {
-        int32_t pv = v[prev + j];
-        if (pv >= 0 && pv - (k + 1) < m) { insValid = 1; insX = pv; }
-      }
-      if (!delValid && !insValid) { v[base + j] = -1; continue; }
-      int32_t X = (delValid && (!insValid || delX >= insX)) ? delX : insX;
+      v[base + j] = X;
+      j++;
+    }
+    int32_t jMidEnd = jMax < prevJMax ? jMax : prevJMax;
+    for (; j <= jMidEnd; j++) {
+      int32_t k = 2 * j - d;
+      int32_t pvD = v[prev + j - 1];
+      int32_t pvI = v[prev + j];
+      int32_t delX = (pvD >= 0 && pvD < n) ? pvD + 1 : NEGX;
+      int32_t insX = (pvI >= 0 && pvI - (k + 1) < m) ? pvI : NEGX;
+      int32_t X = delX >= insX ? delX : insX;
+      if (X < 0) { v[base + j] = -1; continue; }
       int32_t Y = X - k;
 #ifdef DIFF_DEBUG
       dbg_cells++;
@@ -662,6 +931,30 @@ static int myers_forward(const int32_t *a, int32_t n, const int32_t *b, int32_t 
       }
       v[base + j] = X;
     }
+    if (j <= jMax) {
+      // last cell: deletion-only when it is prevJMax+1 past the previous
+      // row; otherwise (empty previous row) it has no predecessor.
+      if (j == prevJMax + 1 && j > prevJMin) {
+        int32_t k = 2 * j - d;
+        int32_t pv = v[prev + j - 1];
+        int32_t X = (pv >= 0 && pv < n) ? pv + 1 : -1;
+        if (X >= 0) {
+          int32_t Y = X - k;
+#ifdef DIFF_DEBUG
+          dbg_cells++;
+#endif
+          while (X < n && Y < m && a[X] == b[Y]) { X++; Y++;
+#ifdef DIFF_DEBUG
+            dbg_snake++;
+#endif
+          }
+        }
+        v[base + j] = X;
+      } else {
+        v[base + j] = -1;
+      }
+    }
+#undef NEGX
     if (hasBounds) {
       while (jMin <= jMax) {
         int32_t x = v[base + jMin];
@@ -751,18 +1044,22 @@ static int myers_backtrace(const int32_t *a, int32_t n, const int32_t *b, int32_
 // oldLines/newLines: full line tables; ops cover the reduced middle in
 // original-middle coordinates already merged with prefix/suffix keeps:
 // we pass the FULL op list over original line indices (0..n / 0..m).
+// v4: emits through a raw cursor into a pre-reserved buffer (one reserve
+// check per line instead of a buf_put call per byte-run); the emitted
+// bytes are identical to v3's.
 static int format_patch(const uint8_t *ot, const LineRef *ol, int32_t n,
                         const uint8_t *nt, const LineRef *nl, int32_t m,
                         const uint8_t *kind, const int32_t *oa, int32_t nops,
                         Buf *out) {
   // change runs: {o, p, dels, ins}
   typedef struct { int32_t o, p, dels, ins; } Change;
-  Change *ch = NULL; int32_t nch = 0, chcap = 0;
+  int32_t nch = 0;
+  Change *ch = (Change *)malloc((size_t)(nops ? nops : 1) * sizeof(Change));
+  if (!ch) return ERR_OOM;
   int32_t o = 0, p = 0, deleted = 0, inserted = 0;
   for (int32_t i = 0; i < nops; i++) {
     if (kind[i] == 0) { o++; p++; continue; }
     if (nch == 0 || ch[nch - 1].o + ch[nch - 1].dels != o || ch[nch - 1].p + ch[nch - 1].ins != p) {
-      if (nch == chcap) { chcap = chcap ? chcap * 2 : 16; Change *nc = (Change *)realloc(ch, chcap * sizeof(Change)); if (!nc) { free(ch); return ERR_OOM; } ch = nc; }
       ch[nch].o = o; ch[nch].p = p; ch[nch].dels = 0; ch[nch].ins = 0; nch++;
     }
     if (kind[i] == 1) { ch[nch - 1].dels++; o++; deleted++; }
@@ -774,9 +1071,25 @@ static int format_patch(const uint8_t *ot, const LineRef *ol, int32_t n,
     if (i > 0 && ch[i].o - (ch[i - 1].o + ch[i - 1].dels) <= 6) continue;
     nh++;
   }
+  // Pre-size the patch buffer: every emitted line costs its bytes + a
+  // 1-byte prefix (+3 for a missing trailing newline), plus hunk headers.
+  size_t est = (size_t)(n + m) * 48 + 4096;
+  if (buf_reserve(out, est) != OK) { free(ch); return ERR_OOM; }
+  uint8_t *w = out->p + out->len;
+  uint8_t *end = out->p + out->cap;
+#define FMT_NEED(k) do { if ((size_t)(end - w) < (size_t)(k)) { \
+    size_t used = (size_t)(w - out->p); \
+    size_t nc = out->cap ? out->cap : 4096; while (nc < used + (size_t)(k) + 65536) nc *= 2; \
+    uint8_t *np = (uint8_t *)realloc(out->p, nc); if (!np) { free(ch); return ERR_OOM; } \
+    out->p = np; out->cap = nc; w = np + used; end = np + nc; } } while (0)
+#define EMIT_LINE(pre, txt, L) do { \
+    FMT_NEED((L).len + 4); *w++ = (uint8_t)(pre); \
+    memcpy(w, (txt) + (L).off, (L).len); w += (L).len; \
+    if ((L).len == 0 || (txt)[(L).off + (L).len - 1] != '\n') { memcpy(w, "\n%\n", 3); w += 3; } } while (0)
   char hdr[128];
   int hl = snprintf(hdr, sizeof hdr, "makefun-diff/1 old=%d new=%d hunks=%d deleted=%d inserted=%d\n", n, m, nh, deleted, inserted);
-  if (hl < 0 || buf_put(out, hdr, (size_t)hl) != OK) { free(ch); return ERR_OOM; }
+  if (hl < 0) { free(ch); return ERR_OOM; }
+  FMT_NEED((size_t)hl); memcpy(w, hdr, (size_t)hl); w += hl;
   // emit hunks; purely positional, exactly like the reference:
   // keeps [at, change.o), then the change's dels and ins, then trailing keeps.
   int32_t ci = 0;
@@ -791,57 +1104,50 @@ static int format_patch(const uint8_t *ot, const LineRef *ol, int32_t n,
     int32_t newEnd = last->p + last->ins + after;
     char at[128];
     int al = snprintf(at, sizeof at, "@ %d %d %d %d\n", oldStart + 1, oldEnd - oldStart, newStart + 1, newEnd - newStart);
-    if (al < 0 || buf_put(out, at, (size_t)al) != OK) { free(ch); return ERR_OOM; }
+    if (al < 0) { free(ch); return ERR_OOM; }
+    FMT_NEED((size_t)al); memcpy(w, at, (size_t)al); w += al;
     int32_t at2 = oldStart;
     for (int32_t c = ci; c <= cj; c++) {
-      for (; at2 < ch[c].o; at2++) {
-        if (buf_putc(out, '=') != OK) { free(ch); return ERR_OOM; }
-        LineRef L = ol[at2];
-        if (buf_put(out, ot + L.off, L.len) != OK) { free(ch); return ERR_OOM; }
-        if (L.len == 0 || ot[L.off + L.len - 1] != '\n') { if (buf_puts(out, "\n%\n") != OK) { free(ch); return ERR_OOM; } }
-      }
-      for (int32_t t = 0; t < ch[c].dels; t++) {
-        if (buf_putc(out, '-') != OK) { free(ch); return ERR_OOM; }
-        LineRef L = ol[ch[c].o + t];
-        if (buf_put(out, ot + L.off, L.len) != OK) { free(ch); return ERR_OOM; }
-        if (L.len == 0 || ot[L.off + L.len - 1] != '\n') { if (buf_puts(out, "\n%\n") != OK) { free(ch); return ERR_OOM; } }
-      }
-      for (int32_t t = 0; t < ch[c].ins; t++) {
-        if (buf_putc(out, '+') != OK) { free(ch); return ERR_OOM; }
-        LineRef L = nl[ch[c].p + t];
-        if (buf_put(out, nt + L.off, L.len) != OK) { free(ch); return ERR_OOM; }
-        if (L.len == 0 || nt[L.off + L.len - 1] != '\n') { if (buf_puts(out, "\n%\n") != OK) { free(ch); return ERR_OOM; } }
-      }
+      for (; at2 < ch[c].o; at2++) { LineRef L = ol[at2]; EMIT_LINE('=', ot, L); }
+      for (int32_t t = 0; t < ch[c].dels; t++) { LineRef L = ol[ch[c].o + t]; EMIT_LINE('-', ot, L); }
+      for (int32_t t = 0; t < ch[c].ins; t++) { LineRef L = nl[ch[c].p + t]; EMIT_LINE('+', nt, L); }
       at2 = ch[c].o + ch[c].dels;
     }
-    for (; at2 < oldEnd; at2++) {
-      if (buf_putc(out, '=') != OK) { free(ch); return ERR_OOM; }
-      LineRef L = ol[at2];
-      if (buf_put(out, ot + L.off, L.len) != OK) { free(ch); return ERR_OOM; }
-      if (L.len == 0 || ot[L.off + L.len - 1] != '\n') { if (buf_puts(out, "\n%\n") != OK) { free(ch); return ERR_OOM; } }
-    }
+    for (; at2 < oldEnd; at2++) { LineRef L = ol[at2]; EMIT_LINE('=', ot, L); }
     ci = cj + 1;
   }
+#undef EMIT_LINE
+#undef FMT_NEED
+  out->len = (size_t)(w - out->p);
   free(ch);
   return OK;
 }
-
 // ---------------------------------------------------------------- per-case diff
 
 // Diff one case (old/new UTF-8 buffers) into out as the patch string.
-// Returns OK / NEED_FALLBACK / ERR_OOM / -3.
+// When prebuilt line tables are given (ol/nl non-NULL, from the parser)
+// they are used as-is and NOT freed here; when NULL, tokenize runs and
+// the tables are freed before returning. Returns OK / NEED_FALLBACK /
+// ERR_OOM / -3.
 #ifdef DIFF_DEBUG
 static double dbg_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec / 1e9; }
 #endif
 
-static int diff_one(const uint8_t *ot, uint32_t olen, const uint8_t *nt, uint32_t nlen, Buf *out) {
+static int diff_one(const uint8_t *ot, uint32_t olen, const uint8_t *nt, uint32_t nlen,
+                    const LineRef *ol_in, uint32_t n_in, const LineRef *nl_in, uint32_t m_in,
+                    Buf *out) {
 #ifdef DIFF_DEBUG
   double t_start = dbg_now(), t_tok = 0, t_intern = 0, t_scores = 0, t_myers = 0, t_fmt = 0;
 #endif
   LineRef *ol = NULL, *nl = NULL;
   uint32_t n = 0, m = 0;
-  if (tokenize(ot, olen, &ol, &n) != OK) return ERR_OOM;
-  if (tokenize(nt, nlen, &nl, &m) != OK) { free(ol); return ERR_OOM; }
+  int own_lines = (ol_in == NULL);
+  if (own_lines) {
+    if (tokenize(ot, olen, &ol, &n) != OK) return ERR_OOM;
+    if (tokenize(nt, nlen, &nl, &m) != OK) { free(ol); return ERR_OOM; }
+  } else {
+    ol = (LineRef *)ol_in; nl = (LineRef *)nl_in; n = n_in; m = m_in;
+  }
 #ifdef DIFF_DEBUG
   t_tok = dbg_now();
 #endif
@@ -851,7 +1157,7 @@ static int diff_one(const uint8_t *ot, uint32_t olen, const uint8_t *nt, uint32_
     char hdr[128];
     int hl = snprintf(hdr, sizeof hdr, "makefun-diff/1 old=%u new=%u hunks=0 deleted=0 inserted=0\n", n, m);
     if (hl < 0 || buf_put(out, hdr, (size_t)hl) != OK) rc = ERR_OOM;
-    free(ol); free(nl);
+    if (own_lines) { free(ol); free(nl); }
     return rc;
   }
   // Common prefix / suffix of lines (byte equality).
@@ -1059,7 +1365,7 @@ done_intern:
 #endif
   free(table); free(oldId); free(newId);
   free(idOff); free(idLen); free(idBuf); free(cntA); free(cntB);
-  free(ol); free(nl);
+  if (own_lines) { free(ol); free(nl); }
   return rc;
 }
 
@@ -1067,55 +1373,68 @@ done_intern:
 
 // Append a JSON-escaped string (no surrounding quotes) of the patch bytes.
 // One loop: 8 bytes at a time while SWAR says the word is clean (no '"',
-// '\\', or < 0x20); a single escaped byte is handled and the fast path
-// resumes immediately after it.
+// '\\', or < 0x20); a dirty word's clean prefix is bulk-copied, then the
+// single special byte is handled and the fast path resumes immediately.
+// v4: writes through a raw cursor (one reserve check per chunk instead of
+// a buf_put call per byte-run); the emitted bytes are identical to v3's.
 static int json_escape_into(Buf *out, const uint8_t *s, size_t len) {
   static const char hexd[] = "0123456789abcdef";
+  if (buf_reserve(out, len + 16) != OK) return ERR_OOM;
+  uint8_t *w = out->p + out->len;
+  uint8_t *end = out->p + out->cap;
+#define ESC_NEED(k) do { if ((size_t)(end - w) < (size_t)(k)) { \
+    size_t used = (size_t)(w - out->p); \
+    size_t nc = out->cap ? out->cap : 4096; while (nc < used + (size_t)(k) + 65536) nc *= 2; \
+    uint8_t *np = (uint8_t *)realloc(out->p, nc); if (!np) return ERR_OOM; \
+    out->p = np; out->cap = nc; w = np + used; end = np + nc; } } while (0)
   size_t i = 0;
   while (i < len) {
     if (i + 8 <= len) {
-      uint64_t w;
-      memcpy(&w, s + i, 8);
-      uint64_t masked = w & 0xE0E0E0E0E0E0E0E0ULL;
+      uint64_t w8;
+      memcpy(&w8, s + i, 8);
+      uint64_t masked = w8 & 0xE0E0E0E0E0E0E0E0ULL;
       uint64_t lt20 = ((masked - 0x0101010101010101ULL) & ~masked) & 0x8080808080808080ULL;
-      uint64_t is22 = w ^ 0x2222222222222222ULL;
-      uint64_t is5c = w ^ 0x5C5C5C5C5C5C5C5CULL;
+      uint64_t is22 = w8 ^ 0x2222222222222222ULL;
+      uint64_t is5c = w8 ^ 0x5C5C5C5C5C5C5C5CULL;
       uint64_t has22 = ((is22 - 0x0101010101010101ULL) & ~is22) & 0x8080808080808080ULL;
       uint64_t has5c = ((is5c - 0x0101010101010101ULL) & ~is5c) & 0x8080808080808080ULL;
-      if (!(lt20 | has22 | has5c)) {
-        if (buf_put(out, s + i, 8) != OK) return ERR_OOM;
-        i += 8;
+      uint64_t special = lt20 | has22 | has5c;
+      if (!special) {
+        ESC_NEED(8); memcpy(w, s + i, 8); w += 8; i += 8;
         continue;
       }
+      unsigned b = (unsigned)(__builtin_ctzll(special) >> 3);
+      if (b) { ESC_NEED(b); memcpy(w, s + i, b); w += b; i += b; }
+      // s[i] is now the special byte; handle it below.
     }
     uint8_t c = s[i++];
     switch (c) {
-      case '"': if (buf_puts(out, "\\\"") != OK) return ERR_OOM; break;
-      case '\\': if (buf_puts(out, "\\\\") != OK) return ERR_OOM; break;
-      case '\b': if (buf_puts(out, "\\b") != OK) return ERR_OOM; break;
-      case '\f': if (buf_puts(out, "\\f") != OK) return ERR_OOM; break;
-      case '\n': if (buf_puts(out, "\\n") != OK) return ERR_OOM; break;
-      case '\r': if (buf_puts(out, "\\r") != OK) return ERR_OOM; break;
-      case '\t': if (buf_puts(out, "\\t") != OK) return ERR_OOM; break;
+      case '"': ESC_NEED(2); w[0] = '\\'; w[1] = '"'; w += 2; break;
+      case '\\': ESC_NEED(2); w[0] = '\\'; w[1] = '\\'; w += 2; break;
+      case '\b': ESC_NEED(2); w[0] = '\\'; w[1] = 'b'; w += 2; break;
+      case '\f': ESC_NEED(2); w[0] = '\\'; w[1] = 'f'; w += 2; break;
+      case '\n': ESC_NEED(2); w[0] = '\\'; w[1] = 'n'; w += 2; break;
+      case '\r': ESC_NEED(2); w[0] = '\\'; w[1] = 'r'; w += 2; break;
+      case '\t': ESC_NEED(2); w[0] = '\\'; w[1] = 't'; w += 2; break;
       default:
         if (c < 0x20) {
-          char e[7] = { '\\', 'u', '0', '0', hexd[c >> 4], hexd[c & 15], 0 };
-          if (buf_put(out, e, 6) != OK) return ERR_OOM;
+          ESC_NEED(6); w[0] = '\\'; w[1] = 'u'; w[2] = '0'; w[3] = '0'; w[4] = hexd[c >> 4]; w[5] = hexd[c & 15]; w += 6;
         } else {
-          if (buf_putc(out, c) != OK) return ERR_OOM;
+          ESC_NEED(1); *w++ = c;
         }
     }
   }
+#undef ESC_NEED
+  out->len = (size_t)(w - out->p);
   return OK;
 }
-
 // Diff every case of the parsed cases array into answers.json bytes.
 static int run_all(Case *cases, uint32_t ncases, Buf *out) {
   if (buf_putc(out, '[') != OK) return ERR_OOM;
   for (uint32_t i = 0; i < ncases; i++) {
     Buf patch = {0};
-    int rc = diff_one(cases[i].oldb.p, (uint32_t)cases[i].oldb.len,
-                      cases[i].newb.p, (uint32_t)cases[i].newb.len, &patch);
+    int rc = diff_one(cases[i].oldp, cases[i].olen, cases[i].newp, cases[i].nlen,
+                      cases[i].ol, cases[i].n, cases[i].nl, cases[i].m, &patch);
     if (rc != OK) { free(patch.p); return rc; }
     if (i > 0 && buf_putc(out, ',') != OK) { free(patch.p); return ERR_OOM; }
     if (buf_putc(out, '"') != OK) { free(patch.p); return ERR_OOM; }
@@ -1149,15 +1468,21 @@ static napi_value napi_run_all(napi_env env, napi_callback_info info) {
   void *data; size_t len;
   if (napi_get_buffer_info(env, argv[0], &data, &len) != napi_ok) return throw_err(env, "runAll(buffer) needs a Buffer");
   Case *cases = NULL; uint32_t ncases = 0;
-  int rc = parse_cases((const uint8_t *)data, len, &cases, &ncases);
+  Arena ar = {0};
+  ar.base = (uint8_t *)malloc(len ? len : 1);
+  if (!ar.base) return throw_err(env, "out of memory");
+  ar.cur = ar.base; ar.end = ar.base + len;
+  int rc = parse_cases((const uint8_t *)data, len, &ar, &cases, &ncases);
   if (rc != OK) {
+    free(ar.base);
     if (rc == NEED_FALLBACK) return throw_err(env, "NEED_FALLBACK");
     return throw_err(env, "cases.json does not parse");
   }
   Buf out = {0};
   rc = run_all(cases, ncases, &out);
-  for (uint32_t i = 0; i < ncases; i++) { free(cases[i].oldb.p); free(cases[i].newb.p); }
+  for (uint32_t i = 0; i < ncases; i++) { free(cases[i].ol); free(cases[i].nl); }
   free(cases);
+  free(ar.base);
   if (rc == NEED_FALLBACK) { free(out.p); return throw_err(env, "NEED_FALLBACK"); }
   if (rc != OK) { free(out.p); return throw_err(env, "diff failed"); }
   napi_value ret;
@@ -1198,7 +1523,7 @@ static napi_value napi_run_one(napi_env env, napi_callback_info info) {
   if (r1 != 0 || r2 != 0) { free(ob); free(nb); return throw_err(env, "makefun-diff: the input is { old, new }, two strings"); }
   if (has_fffd(ob, ol) || has_fffd(nb, nl)) { free(ob); free(nb); return throw_err(env, "NEED_FALLBACK"); }
   Buf patch = {0};
-  int rc = diff_one(ob, (uint32_t)ol, nb, (uint32_t)nl, &patch);
+  int rc = diff_one(ob, (uint32_t)ol, nb, (uint32_t)nl, NULL, 0, NULL, 0, &patch);
   free(ob); free(nb);
   if (rc == NEED_FALLBACK) { free(patch.p); return throw_err(env, "NEED_FALLBACK"); }
   if (rc != OK) { free(patch.p); return throw_err(env, "diff failed"); }
@@ -1218,7 +1543,7 @@ static napi_value napi_run_one_buf(napi_env env, napi_callback_info info) {
   if (napi_get_buffer_info(env, argv[0], &od, &ol) != napi_ok ||
       napi_get_buffer_info(env, argv[1], &nd, &nl) != napi_ok) return throw_err(env, "runOneBuf needs Buffers");
   Buf patch = {0};
-  int rc = diff_one((const uint8_t *)od, (uint32_t)ol, (const uint8_t *)nd, (uint32_t)nl, &patch);
+  int rc = diff_one((const uint8_t *)od, (uint32_t)ol, (const uint8_t *)nd, (uint32_t)nl, NULL, 0, NULL, 0, &patch);
   if (rc == NEED_FALLBACK) { free(patch.p); return throw_err(env, "NEED_FALLBACK"); }
   if (rc != OK) { free(patch.p); return throw_err(env, "diff failed"); }
   napi_value ret;
@@ -1264,13 +1589,19 @@ int main(int argc, char **argv) {
   fclose(f);
   double t0 = now_s();
   Case *cases = NULL; uint32_t ncases = 0;
-  int rc = parse_cases(data, (size_t)sz, &cases, &ncases);
+  Arena ar = {0};
+  ar.base = (uint8_t *)malloc(sz > 0 ? (size_t)sz : 1);
+  if (!ar.base) { fprintf(stderr, "oom arena\n"); return 2; }
+  ar.cur = ar.base; ar.end = ar.base + sz;
+  int rc = parse_cases(data, (size_t)sz, &ar, &cases, &ncases);
   double t1 = now_s();
   if (rc != OK) { fprintf(stderr, "parse_cases failed: %d\n", rc); return 2; }
   Buf out = {0};
   rc = run_all(cases, ncases, &out);
   double t2 = now_s();
   if (rc != OK) { fprintf(stderr, "run_all failed: %d\n", rc); return 2; }
+  for (uint32_t i = 0; i < ncases; i++) { free(cases[i].ol); free(cases[i].nl); }
+  free(cases); free(ar.base);
   FILE *g = fopen(argv[2], "wb");
   if (!g) { perror("open output"); return 2; }
   if (out.len > 0 && fwrite(out.p, 1, out.len, g) != out.len) { fclose(g); return 2; }

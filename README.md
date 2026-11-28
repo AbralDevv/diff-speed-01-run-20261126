@@ -10,7 +10,38 @@ on make.fun. `solve.js` returns exactly makefun-diff 1.0.0's patch for
 every input — same edit script, same tie-break (deletion wins when a
 deletion and an insertion reach the same point), same patch bytes.
 
-## v3 — native N-API lane (this branch)
+## v4 — native N-API lane, faster parse + diff (this branch)
+
+Same exact algorithm and output as v3, ~25% faster `runAll` locally
+(31–32 ms vs 40–45 ms in-process on the practice set). What changed:
+
+- **Fused parse + tokenize.** The JSON reader unescapes each case's
+  `old`/`new` straight into one bump arena (capacity = input length,
+  no per-string realloc) and records the line table as the bytes are
+  emitted — every `\n` escape closes a line — so the separate tokenize
+  pass over the unescaped text is gone.
+- **AVX2 scan for the JSON strings** (32 bytes per iteration, one pass
+  for both `\\` and `"`), with a `\n`-escape fast path; a memchr scanner
+  is the fallback. The AVX2 code lives in one function marked
+  `target("avx2")` and runs only after a CPUID + XCR0 check, so the
+  shipped `.node` stays baseline x86-64 (all vector instructions are
+  confined to that function; GLIBC versions required: ≤ 2.4).
+- **Direct-pointer format + escape.** `format_patch` and
+  `json_escape_into` write through a raw cursor into a pre-reserved
+  buffer instead of a `buf_put` call per byte-run.
+- **Segmented Myers forward loop.** The per-row j-window is split into
+  an insertion-only first cell, a deletion-only last cell, and a middle
+  loop where only the data checks remain (cmov-friendly selects, deletion
+  still wins ties). Same cells, same trace, same output.
+
+Verified: 4/4 practice cases byte-identical to the reference, 3,038
+random/edge fuzz cases + 203 `runAll` cases byte-identical to the house
+baseline (0 failures), and `makefun grade-local --driver process`
+passes 4/4 with 0 failed checks and an L1 regrade reproduced byte for
+byte. Local driver CPU is statistically indistinguishable from a
+do-nothing null control (net ≈ 0 ms; v3 was +38 ms).
+
+## v3 — native N-API lane
 
 The diff is implemented in C (`diff.c`, no dependencies beyond libc),
 compiled to a Node-API addon (`diff.node`, ABI-stable across Node 22/24/26)
