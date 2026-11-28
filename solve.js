@@ -44,31 +44,37 @@ const SLAB32_INIT = 65536;
 const SLAB32_MAX = 1048576;
 const SENT16 = 0xFFFF;
 
+// Reusable scratch typed arrays, grown as needed and overwritten on every
+// case (they hold per-case working data only, never answers, so nothing
+// carries from one case to the next): avoids re-allocating ~1 MB of typed
+// arrays per case and the GC that follows. Callers use them only inside one
+// run() call, so reusing them across cases is safe.
+let scratchTable = null;
+let scratchArrId = null;
+let scratchFirstPos = null;
+let scratchSeen = null;
+let scratchLongPos = null;
+let scratchLongRed = null;
+let scratchLongMap = null;
+let scratchSlab16 = null;
+
 function tokenize(text) {
   const lines = text.split('\n');
   if (lines[lines.length - 1] === '') lines.pop();
   return lines;
 }
 
-/** Fast O(1) 32-bit string hash (exact equality always verified on probe). */
+// Fast O(1) 32-bit string hash (exact equality always verified on probe):
+// length + first / middle / last code units only. Sampling fewer positions
+// is enough to spread this corpus of random-word lines, and each sample
+// saved is a charCodeAt + Math.imul per line on both sides.
 function hashLine(s) {
   const l = s.length;
   if (l === 0) return 0;
   let h = l;
   h = Math.imul(h ^ s.charCodeAt(0), 2654435761);
+  h = Math.imul(h ^ s.charCodeAt(l >> 1), 3266489917);
   h = Math.imul(h ^ s.charCodeAt(l - 1), 2246822519);
-  if (l > 2) {
-    h = Math.imul(h ^ s.charCodeAt(l >> 1), 3266489917);
-    if (l > 4) {
-      h = Math.imul(h ^ s.charCodeAt(1), 668265263);
-      h = Math.imul(h ^ s.charCodeAt(l - 2), 374761393);
-      if (l > 8) {
-        h = Math.imul(h ^ s.charCodeAt(l >> 2), 2654435761);
-        h = Math.imul(h ^ s.charCodeAt((l * 3) >> 2), 2246822519);
-        h = Math.imul(h ^ s.charCodeAt(l - 3), 3266489917);
-      }
-    }
-  }
   return (h ^ (h >>> 15)) >>> 0;
 }
 
@@ -84,11 +90,14 @@ function internFirst16(arr, noNL) {
   const target = last * 2 + 1;
   while (cap < target) cap <<= 1;
   const mask = cap - 1;
-  const table = new Uint16Array(cap);
-  table.fill(SENT16);
+  let table = scratchTable;
+  if (!table || table.length < cap) { table = new Uint16Array(cap); scratchTable = table; }
+  table.fill(SENT16, 0, cap);
   const keyStr = new Array(last);
-  const arrId = new Uint16Array(len);
-  const firstPos = new Uint16Array(len);
+  let arrId = scratchArrId;
+  if (!arrId || arrId.length < len) { arrId = new Uint16Array(len); scratchArrId = arrId; }
+  let firstPos = scratchFirstPos;
+  if (!firstPos || firstPos.length < len) { firstPos = new Uint16Array(len); scratchFirstPos = firstPos; }
   let nextId = 0;
   for (let i = 0; i < last; i++) {
     const line = arr[i];
@@ -125,10 +134,15 @@ function internSecondAndCompact16(shortArr, longArr, shortNoNL, longNoNL, table,
   const lLen = longArr.length;
   const sLast = shortNoNL ? sLen - 1 : sLen;
   const lLast = longNoNL ? lLen - 1 : lLen;
-  const seen = new Uint8Array(nextId + 1);
-  const longPos = new Uint16Array(nextId + 1);
-  const longRed = new Uint16Array(lLen);
-  const longMap = new Uint16Array(lLen);
+  let seen = scratchSeen;
+  if (!seen || seen.length < nextId + 1) { seen = new Uint8Array(nextId + 1); scratchSeen = seen; }
+  seen.fill(0, 0, nextId + 1);
+  let longPos = scratchLongPos;
+  if (!longPos || longPos.length < nextId + 1) { longPos = new Uint16Array(nextId + 1); scratchLongPos = longPos; }
+  let longRed = scratchLongRed;
+  if (!longRed || longRed.length < lLen) { longRed = new Uint16Array(lLen); scratchLongRed = longRed; }
+  let longMap = scratchLongMap;
+  if (!longMap || longMap.length < lLen) { longMap = new Uint16Array(lLen); scratchLongMap = longMap; }
   let longOut = 0;
   let shift = 0;
   let prevId = SENT16;
@@ -595,7 +609,7 @@ function myersForward16(a, b, v0, U, remUA, maxScoreA, remUB, maxScoreB) {
   const rowJMin = new Int32Array(U + 1);
   const rowJMax = new Int32Array(U + 1);
   let slabCap = SLAB16_INIT;
-  let slab = new Uint16Array(slabCap);
+  let slab = scratchSlab16 && scratchSlab16.length >= SLAB16_INIT ? scratchSlab16 : new Uint16Array(SLAB16_INIT);
   slab[0] = v0;
   rowBuf[0] = slab;
   rowOff[0] = 0;
@@ -721,6 +735,7 @@ function myersForward16(a, b, v0, U, remUA, maxScoreA, remUB, maxScoreB) {
     if (d >= absDelta && ((d - delta) & 1) === 0) {
       const jT = (delta + d) >> 1;
       if (jT >= jMin && jT <= jMax && slab[off + jT] === n) {
+        if (!scratchSlab16 || slab.length > scratchSlab16.length) scratchSlab16 = slab;
         return { finalD: d, rowBuf, rowOff, rowJMin, rowJMax };
       }
     }
@@ -1075,8 +1090,12 @@ function formatPatch(
   prefixLines, aBeforeBase, aMidEnd, n, m,
   oldNoNLOut, newNoNLOut, chg, numChg, deleted, inserted
 ) {
+  // One rope-appended body string instead of an array of per-line strings
+  // joined at the end: no intermediate '=' + line allocation per line and
+  // no join walk over ~50k elements. Bytes identical to the array version:
+  // header + '\n' + (line + '\n') for every body line.
   const lastB = numChg - 1;
-  const out = [''];
+  let body = '';
   let numHunks = 0;
   let i = 0;
   while (i < numChg) {
@@ -1103,7 +1122,7 @@ function formatPatch(
     if (after > CONTEXT) after = CONTEXT;
     const oldEnd = lastO + lastDels + after;
     const newEnd = chg[wl + 1] + prefixLines + chg[wl + 3] + after;
-    out.push('@ ' + (oldStart + 1) + ' ' + (oldEnd - oldStart) + ' ' + (newStart + 1) + ' ' + (newEnd - newStart));
+    body += '@ ' + (oldStart + 1) + ' ' + (oldEnd - oldStart) + ' ' + (newStart + 1) + ' ' + (newEnd - newStart) + '\n';
     let at = oldStart;
     for (let k = i; k <= j; k++) {
       const wk = (lastB - k) * 4;
@@ -1112,29 +1131,36 @@ function formatPatch(
       const cd = chg[wk + 2];
       const ci = chg[wk + 3];
       for (; at < co; at++) {
-        out.push('=' + (at < prefixLines ? aBefore[at - aBeforeBase] : aMid[at - prefixLines]));
+        body += '=';
+        body += (at < prefixLines ? aBefore[at - aBeforeBase] : aMid[at - prefixLines]);
+        body += '\n';
       }
       const aOff = co - prefixLines;
       for (let t = 0; t < cd; t++) {
-        out.push('-' + aMid[aOff + t]);
+        body += '-';
+        body += aMid[aOff + t];
+        body += '\n';
       }
-      if (oldNoNLOut && cd > 0 && co + cd === n) out.push('%');
+      if (oldNoNLOut && cd > 0 && co + cd === n) body += '%\n';
       const bOff = cp - prefixLines;
       for (let t = 0; t < ci; t++) {
-        out.push('+' + bMid[bOff + t]);
+        body += '+';
+        body += bMid[bOff + t];
+        body += '\n';
       }
-      if (newNoNLOut && ci > 0 && cp + ci === m) out.push('%');
+      if (newNoNLOut && ci > 0 && cp + ci === m) body += '%\n';
       at = co + cd;
     }
     for (; at < oldEnd; at++) {
-      out.push('=' + (at < aMidEnd ? aMid[at - prefixLines] : aAfter[at - aMidEnd]));
+      body += '=';
+      body += (at < aMidEnd ? aMid[at - prefixLines] : aAfter[at - aMidEnd]);
+      body += '\n';
     }
-    if (oldNoNLOut && after > 0 && oldEnd === n) out.push('%');
+    if (oldNoNLOut && after > 0 && oldEnd === n) body += '%\n';
     numHunks++;
     i = j + 1;
   }
-  out[0] = FORMAT + ' old=' + n + ' new=' + m + ' hunks=' + numHunks + ' deleted=' + deleted + ' inserted=' + inserted;
-  return out.join('\n') + '\n';
+  return FORMAT + ' old=' + n + ' new=' + m + ' hunks=' + numHunks + ' deleted=' + deleted + ' inserted=' + inserted + '\n' + body;
 }
 
 /** makefun-diff 1.0.0's answer for one case's input, faster. */

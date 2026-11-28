@@ -18,3 +18,19 @@ the backtrace writes the patch's change blocks straight into a single
 baseline.
 `main.ts` is the harness driver: it reads `/input/cases.json`, answers
 each case alone with `run()`, and writes `/output/answers.json`.
+
+## v3 — pure-JS lane (this branch)
+
+v2 plus three cold-start optimizations, same exact answers (3,018 fuzz
+cases byte-identical to the house baseline):
+
+- Reusable module-level scratch typed arrays (intern tables, Myers slabs),
+  grown as needed and overwritten per case instead of re-allocated: ~1 MB
+  less allocation per case, less GC.
+- `formatPatch` builds the patch as one rope-appended string instead of an
+  array of per-line strings joined at the end.
+- Cheaper line hash (length + first / middle / last code units only).
+
+Local full-driver CPU (median of 3, this VM): v3-js 376 ms vs v2 398 ms
+vs baseline 1,777 ms — a modest ~5% over v2. The big leap is the native
+N-API lane on branch `v3-wasm` (263 ms).
