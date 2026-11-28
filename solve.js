@@ -678,7 +678,7 @@ export function run(input) {
     if (after > CONTEXT) after = CONTEXT;
     const oldEnd = lastO + lastDels + after;
     const newEnd = chg[wl + 1] + base + chg[wl + 3] + after;
-    out.push('@ ' + (oldStart + 1) + ' ' + (oldEnd - oldStart) + ' ' + (newStart + 1) + ' ' + (newEnd - newStart) + '\n');
+    out.push('@ ' + (oldStart + 1) + ' ' + (oldEnd - oldStart) + ' ' + (newStart + 1) + ' ' + (newEnd - newStart));
     let at = oldStart;
     for (let k = i; k <= j; k++) {
       const wk = (lastB - k) * 4;
@@ -687,26 +687,27 @@ export function run(input) {
       const cd = chg[wk + 2];
       const ci = chg[wk + 3];
       for (; at < co; at++) {
-        const line = at < prefixLines ? aBefore[at - aBeforeBase] : aMid[at - prefixLines];
-        out.push('=' + line + (oldNoNLOut && at === n - 1 ? '\n%\n' : '\n'));
+        out.push('=' + (at < prefixLines ? aBefore[at - aBeforeBase] : aMid[at - prefixLines]));
       }
+      const aOff = co - prefixLines;
       for (let t = 0; t < cd; t++) {
-        const g = co + t;
-        out.push('-' + aMid[g - prefixLines] + (oldNoNLOut && g === n - 1 ? '\n%\n' : '\n'));
+        out.push('-' + aMid[aOff + t]);
       }
+      if (oldNoNLOut && cd > 0 && co + cd === n) out.push('%');
+      const bOff = cp - prefixLines;
       for (let t = 0; t < ci; t++) {
-        const g = cp + t;
-        out.push('+' + bMid[g - prefixLines] + (newNoNLOut && g === m - 1 ? '\n%\n' : '\n'));
+        out.push('+' + bMid[bOff + t]);
       }
+      if (newNoNLOut && ci > 0 && cp + ci === m) out.push('%');
       at = co + cd;
     }
     for (; at < oldEnd; at++) {
-      const line = at < aMidEnd ? aMid[at - prefixLines] : aAfter[at - aMidEnd];
-      out.push('=' + line + (oldNoNLOut && at === n - 1 ? '\n%\n' : '\n'));
+      out.push('=' + (at < aMidEnd ? aMid[at - prefixLines] : aAfter[at - aMidEnd]));
     }
+    if (oldNoNLOut && after > 0 && oldEnd === n) out.push('%');
     numHunks++;
     i = j + 1;
   }
-  out[0] = FORMAT + ' old=' + n + ' new=' + m + ' hunks=' + numHunks + ' deleted=' + deleted + ' inserted=' + inserted + '\n';
-  return out.join('');
+  out[0] = FORMAT + ' old=' + n + ' new=' + m + ' hunks=' + numHunks + ' deleted=' + deleted + ' inserted=' + inserted;
+  return out.join('\n') + '\n';
 }
