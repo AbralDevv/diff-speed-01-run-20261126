@@ -10,7 +10,49 @@ on make.fun. `solve.js` returns exactly makefun-diff 1.0.0's patch for
 every input — same edit script, same tie-break (deletion wins when a
 deletion and an insertion reach the same point), same patch bytes.
 
-## v4 — native N-API lane, faster parse + diff (this branch)
+## v5 — SIMD Myers/escape/CRC32C, compressed trace, faster JSON parse (this branch)
+
+Same exact makefun-diff 1.0.0 algorithm and byte-identical output as v4,
+~30% faster in-process `runAll` locally (22.6 ms steady / 28.1 ms cold
+vs 31.8 ms steady / 40.6 ms cold in v4; C bench: parse 4.5 ms vs 8.3–8.5 ms,
+`run_all` 15.9–16.0 ms vs 20.9–22.1 ms; driver-level `node main.ts`
+trimmed mean 208.5 ms vs 227.1 ms for v4). What changed:
+
+- **AVX2 Myers + compressed trace rows.** `myers_forward_avx2` and
+  `h_guided_beam_ub_avx2` (CPUID + XCR0-gated `target("avx2")`, scalar
+  fallback byte-identical) vectorize 8x int32 max-select (`vpmaxsd` +
+  unsigned-min bounds checks) while keeping the rare snake loop scalar.
+  Each trace row packs only its trimmed `[jMin..jMax]` window instead of
+  triangular `d*(d+1)/2`, shrinking V-trace memory ~12x (6.9 MB → 0.66 MB)
+  and cutting ~1,500 cold page faults.
+- **CPUID-gated SSE4.2 CRC32C + lockstep interning.** `intern_lines_sse42`
+  (`target("sse4.2")`, scalar fallback) uses 3-lane hardware `crc32` over
+  the same sampled lanes, pre-sizes ID arrays to `na + nb` (zero reallocs),
+  and predicts sequential lockstep matches on the `new` side (~85–90% hit
+  rate, verified byte-for-byte via `memcmp`).
+- **Direct-store AVX2 JSON parser.** `j_text_string_avx2` writes loaded
+  32-byte YMM vectors straight to the bump arena (removing per-line
+  `memcpy`), keeps cursors in local registers, adds `\r\n` and consecutive
+  escape fast paths, and pre-sizes `LineRef` tables — cutting parse from
+  ~8.3 ms to ~4.5 ms.
+- **Direct Change backtrace, deferred Fenwick scores, AVX2 JSON escape.**
+  `myers_backtrace_changes` emits full-coordinate `Change` runs directly
+  without intermediate `kind/oa/ob` or `fk/fa/fb` arrays; `format_patch`
+  uses fast integer emission and tight reserve sizing; `compute_side_score`
+  uses a single `posOther` table and exact deferred Fenwick updates;
+  `json_escape_into_avx2` scans/stores 32 bytes/iter into a pre-sized
+  output buffer handed to Node via `napi_create_external_buffer` (with
+  fallback to `napi_create_buffer_copy`).
+
+All SIMD instructions remain strictly confined to CPUID-gated `target(...)`
+functions (verified via `objdump -d`, 0 leaked instructions); shipped
+`diff.node` stays baseline x86-64 with the same GLIBC symbol ceiling as v4.
+Verified: 4/4 practice cases byte-identical to `expected.json`, 3,038
+`run()` + 203 `runAll` + 38 edge fuzz cases (0 failures on both SIMD and
+forced-scalar builds), `makefun grade-local --driver process` 4/4 with
+L1 regrade reproduced byte for byte, and `makefun check` 0 failed.
+
+## v4 — native N-API lane, faster parse + diff
 
 Same exact algorithm and output as v3, ~25% faster `runAll` locally
 (31–32 ms vs 40–45 ms in-process on the practice set). What changed:

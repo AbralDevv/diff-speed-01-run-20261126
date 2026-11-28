@@ -1,4 +1,4 @@
-// diff-speed v3 (native) — a faster drop-in for makefun-diff 1.0.0.
+// diff-speed v5 (native) — a faster drop-in for makefun-diff 1.0.0.
 //
 // Exact reimplementation of makefun-diff 1.0.0 (Myers greedy search, deletion
 // wins ties, no edge-diagonal pruning) over interned line ids, with exact
@@ -113,12 +113,17 @@ static void j_skip_ws(JParser *j) {
 // Bump arena: one malloc, no per-string realloc, no per-put checks.
 typedef struct { uint8_t *base, *cur, *end; } Arena;
 
+static int lines_grow(LineRef **lines, uint32_t *cap) {
+  uint32_t nc = *cap ? *cap * 2 : 1024;
+  LineRef *np = (LineRef *)realloc(*lines, nc * sizeof(LineRef));
+  if (!np) return ERR_OOM;
+  *lines = np; *cap = nc;
+  return OK;
+}
+
 static int lines_push(LineRef **lines, uint32_t *n, uint32_t *cap, uint32_t off, uint32_t len) {
-  if (*n == *cap) {
-    uint32_t nc = *cap ? *cap * 2 : 1024;
-    LineRef *np = (LineRef *)realloc(*lines, nc * sizeof(LineRef));
-    if (!np) return ERR_OOM;
-    *lines = np; *cap = nc;
+  if (__builtin_expect(*n == *cap, 0)) {
+    if (lines_grow(lines, cap) != OK) return ERR_OOM;
   }
   (*lines)[*n].off = off; (*lines)[*n].len = len; (*n)++;
   return OK;
@@ -227,9 +232,15 @@ static int j_text_string_mc(JParser *j, Arena *ar, LineRef **lines, uint32_t *nl
     }
     if (!bs) return -3; // unterminated string
     if (bs > j->p) { memcpy(ar->cur, j->p, (size_t)(bs - j->p)); ar->cur += (size_t)(bs - j->p); written += (uint32_t)(bs - j->p); }
-    // Fast path: the overwhelmingly common escape is \n (every line end).
+    // Fast paths: \n (LF line end) and \r\n (CRLF line end).
     if (bs + 1 < j->end && bs[1] == 'n') {
       *ar->cur++ = '\n'; j->p = bs + 2; written++;
+      if (lines_push(lines, nlines, linesCap, lineStart, written - lineStart) != OK) return ERR_OOM;
+      lineStart = written;
+      continue;
+    }
+    if (bs + 3 < j->end && bs[1] == 'r' && bs[2] == '\\' && bs[3] == 'n') {
+      ar->cur[0] = '\r'; ar->cur[1] = '\n'; ar->cur += 2; j->p = bs + 4; written += 2;
       if (lines_push(lines, nlines, linesCap, lineStart, written - lineStart) != OK) return ERR_OOM;
       lineStart = written;
       continue;
@@ -269,54 +280,130 @@ static int cpu_has_avx2(void) {
   return 1;
 }
 
+// SSE4.2 (hardware crc32) present? Computed once via CPUID leaf 1 ECX bit 20.
+static int cpu_has_sse42(void) {
+  static int cached = -1;
+  if (cached >= 0) return cached;
+  cached = 0;
+  unsigned int eax, ebx, ecx, edx;
+  if (__get_cpuid_max(0, NULL) < 1) return 0;
+  __cpuid(1, eax, ebx, ecx, edx);
+  if (ecx & (1u << 20)) cached = 1;
+  return cached;
+}
+
 // AVX2 scanner: 32 bytes per iteration, one pass for '\\' and '"'.
+// Direct 32-byte YMM stores into the bump arena (guaranteed in bounds since
+// every input byte emits <= 1 output byte and ar->end - dst >= end - p),
+// local register cursors, \n and \r\n fast paths with consecutive-escape
+// drain, and inline LineRef append.
 __attribute__((target("avx2")))
 static int j_text_string_avx2(JParser *j, Arena *ar, LineRef **lines, uint32_t *nlines,
                               uint32_t *linesCap, const uint8_t **textStart, uint32_t *textLen) {
-  if (j->p >= j->end || *j->p != '"') return -3;
-  j->p++;
-  const uint8_t *ts = ar->cur;
-  uint32_t lineStart = 0, written = 0;
+  const uint8_t *p = j->p, *end = j->end;
+  if (p >= end || *p != '"') return -3;
+  p++;
+  uint8_t *dst = ar->cur;
+  if ((size_t)(ar->end - dst) < (size_t)(end - p))
+    return j_text_string_mc(j, ar, lines, nlines, linesCap, textStart, textLen);
+  const uint8_t *ts = dst;
+  uint32_t lineStart = 0;
+  if (*linesCap == 0) {
+    size_t rem = (size_t)(end - p);
+    uint32_t est = (rem > (1u << 18)) ? 40960u : 256u;
+    LineRef *np = (LineRef *)malloc(est * sizeof(LineRef));
+    if (!np) return ERR_OOM;
+    *lines = np; *linesCap = est;
+  }
+  LineRef *ls = *lines;
+  uint32_t nl = *nlines, lcap = *linesCap;
   const __m256i vbs = _mm256_set1_epi8('\\');
   const __m256i vdq = _mm256_set1_epi8('"');
-  while (j->p < j->end) {
-    while (j->p + 32 <= j->end) {
-      __m256i w = _mm256_loadu_si256((const __m256i *)j->p);
-      uint32_t mask = (uint32_t)_mm256_movemask_epi8(
-          _mm256_or_si256(_mm256_cmpeq_epi8(w, vbs), _mm256_cmpeq_epi8(w, vdq)));
-      if (!mask) { memcpy(ar->cur, j->p, 32); ar->cur += 32; j->p += 32; written += 32; continue; }
-      unsigned b = __builtin_ctz(mask);
-      if (b) { memcpy(ar->cur, j->p, b); ar->cur += b; j->p += b; written += b; }
+  while (p + 36 <= end) {
+    __m256i w = _mm256_loadu_si256((const __m256i *)p);
+    uint32_t mask = (uint32_t)_mm256_movemask_epi8(
+        _mm256_or_si256(_mm256_cmpeq_epi8(w, vbs), _mm256_cmpeq_epi8(w, vdq)));
+    _mm256_storeu_si256((__m256i *)dst, w);
+    if (!mask) { dst += 32; p += 32; continue; }
+    unsigned b = (unsigned)__builtin_ctz(mask);
+    dst += b; p += b;
+    for (;;) {
+      uint16_t e2; memcpy(&e2, p, 2);
+      if (__builtin_expect(e2 == 0x6E5Cu, 1)) { // "\\n"
+        *dst++ = '\n'; p += 2;
+        uint32_t written = (uint32_t)(dst - ts);
+        if (__builtin_expect(nl == lcap, 0)) {
+          *lines = ls; *nlines = nl; *linesCap = lcap;
+          if (lines_grow(lines, linesCap) != OK) return ERR_OOM;
+          ls = *lines; lcap = *linesCap;
+        }
+        ls[nl].off = lineStart; ls[nl].len = written - lineStart; nl++;
+        lineStart = written;
+        if (p + 4 <= end && *p == '\\') continue;
+        break;
+      }
+      uint32_t e4; memcpy(&e4, p, 4);
+      if (e4 == 0x6E5C725Cu) { // "\\r\\n"
+        dst[0] = '\r'; dst[1] = '\n'; dst += 2; p += 4;
+        uint32_t written = (uint32_t)(dst - ts);
+        if (__builtin_expect(nl == lcap, 0)) {
+          *lines = ls; *nlines = nl; *linesCap = lcap;
+          if (lines_grow(lines, linesCap) != OK) return ERR_OOM;
+          ls = *lines; lcap = *linesCap;
+        }
+        ls[nl].off = lineStart; ls[nl].len = written - lineStart; nl++;
+        lineStart = written;
+        if (p + 4 <= end && *p == '\\') continue;
+        break;
+      }
+      if (*p == '"') { p++; goto done; }
+      uint32_t written = (uint32_t)(dst - ts);
+      j->p = p; ar->cur = dst; *lines = ls; *nlines = nl; *linesCap = lcap;
+      { int r = j_emit_escape(j, ar, lines, nlines, linesCap, &written, &lineStart); if (r != OK) return r; }
+      p = j->p; dst = ar->cur; ls = *lines; nl = *nlines; lcap = *linesCap;
       break;
     }
-    if (j->p >= j->end) return -3;
-    uint8_t c = *j->p;
-    if (c == '"') { j->p++; goto done; }
-    if (c == '\\' && j->p + 1 < j->end && j->p[1] == 'n') {
-      *ar->cur++ = '\n'; j->p += 2; written++;
-      if (lines_push(lines, nlines, linesCap, lineStart, written - lineStart) != OK) return ERR_OOM;
-      lineStart = written;
-      continue;
-    }
-    if (c != '\\') {
-      // Ordinary byte (also the tail path: fewer than 32 bytes left).
-      // A raw '\n' closes a line; it cannot occur in valid JSON.
-      *ar->cur++ = c; j->p++; written++;
-      if (c == '\n') {
-        if (lines_push(lines, nlines, linesCap, lineStart, written - lineStart) != OK) return ERR_OOM;
-        lineStart = written;
-      }
-      continue;
-    }
-    { int r = j_emit_escape(j, ar, lines, nlines, linesCap, &written, &lineStart); if (r != OK) return r; }
   }
+  while (p < end) {
+    uint8_t c = *p;
+    if (c == '"') { p++; goto done; }
+    if (c == '\\') {
+      uint32_t written = (uint32_t)(dst - ts);
+      j->p = p; ar->cur = dst; *lines = ls; *nlines = nl; *linesCap = lcap;
+      { int r = j_emit_escape(j, ar, lines, nlines, linesCap, &written, &lineStart); if (r != OK) return r; }
+      p = j->p; dst = ar->cur; ls = *lines; nl = *nlines; lcap = *linesCap;
+      continue;
+    }
+    *dst++ = c; p++;
+    if (c == '\n') {
+      uint32_t written = (uint32_t)(dst - ts);
+      if (__builtin_expect(nl == lcap, 0)) {
+        *lines = ls; *nlines = nl; *linesCap = lcap;
+        if (lines_grow(lines, linesCap) != OK) return ERR_OOM;
+        ls = *lines; lcap = *linesCap;
+      }
+      ls[nl].off = lineStart; ls[nl].len = written - lineStart; nl++;
+      lineStart = written;
+    }
+  }
+  j->p = p; ar->cur = dst; *lines = ls; *nlines = nl; *linesCap = lcap;
   return -3;
 done:
-  if (lineStart < written) {
-    if (lines_push(lines, nlines, linesCap, lineStart, written - lineStart) != OK) return ERR_OOM;
+  {
+    uint32_t written = (uint32_t)(dst - ts);
+    if (lineStart < written) {
+      if (__builtin_expect(nl == lcap, 0)) {
+        *lines = ls; *nlines = nl; *linesCap = lcap;
+        if (lines_grow(lines, linesCap) != OK) return ERR_OOM;
+        ls = *lines; lcap = *linesCap;
+      }
+      ls[nl].off = lineStart; ls[nl].len = written - lineStart; nl++;
+    }
+    j->p = p; ar->cur = dst;
+    *lines = ls; *nlines = nl; *linesCap = lcap;
+    *textStart = ts; *textLen = written;
+    return OK;
   }
-  *textStart = ts; *textLen = written;
-  return OK;
 }
 #endif // __x86_64__
 
@@ -602,65 +689,66 @@ long dbg_cells = 0, dbg_snake = 0;
 #endif
 
 // Exact admissible gap cost (capped at 2) between non-unique slices.
+// posOther[id] >= 0 iff id is unique on both sides (replaces separate isUniq).
 // Ported from v2's gapCostCap2; always <= the true edit distance.
 static int gap_cost_cap2(const int32_t *a, int32_t a1, int32_t a2,
                          const int32_t *b, int32_t b1, int32_t b2,
-                         const uint8_t *isUniq) {
+                         const int32_t *posOther) {
   int32_t la = a2 - a1;
   if (la == 0) {
     int32_t lb = 0;
-    for (int32_t j = b1; j < b2; j++) { if (!isUniq[b[j]]) { lb++; if (lb >= 2) return 2; } }
+    for (int32_t j = b1; j < b2; j++) { if (posOther[b[j]] < 0) { lb++; if (lb >= 2) return 2; } }
     return lb;
   }
   if (b2 - b1 == la) {
     int eq = 1, hasU = 0;
     for (int32_t k = 0; k < la; k++) {
       int32_t bv = b[b1 + k];
-      if (isUniq[bv]) { hasU = 1; break; }
+      if (posOther[bv] >= 0) { hasU = 1; break; }
       if (a[a1 + k] != bv) eq = 0;
     }
     if (!hasU) return eq ? 0 : 2;
   }
   int32_t lb = 0;
-  for (int32_t j = b1; j < b2; j++) if (!isUniq[b[j]]) lb++;
+  for (int32_t j = b1; j < b2; j++) if (posOther[b[j]] < 0) lb++;
   int32_t diff = la - lb;
   if (diff >= 2 || diff <= -2) return 2;
   if (diff == 0) {
     int32_t ai = a1;
-    for (int32_t j = b1; j < b2; j++) { int32_t bv = b[j]; if (!isUniq[bv] && a[ai++] != bv) return 2; }
+    for (int32_t j = b1; j < b2; j++) { int32_t bv = b[j]; if (posOther[bv] < 0 && a[ai++] != bv) return 2; }
     return 0;
   }
   if (diff == 1) {
     int32_t ai = a1;
-    for (int32_t j = b1; j < b2; j++) { int32_t bv = b[j]; if (!isUniq[bv]) { while (ai < a2 && a[ai] != bv) ai++; if (ai == a2) return 2; ai++; } }
+    for (int32_t j = b1; j < b2; j++) { int32_t bv = b[j]; if (posOther[bv] < 0) { while (ai < a2 && a[ai] != bv) ai++; if (ai == a2) return 2; ai++; } }
     return 1;
   }
   int32_t ai = a1;
-  for (int32_t j = b1; j < b2 && ai < a2; j++) { int32_t bv = b[j]; if (!isUniq[bv] && a[ai] == bv) ai++; }
+  for (int32_t j = b1; j < b2 && ai < a2; j++) { int32_t bv = b[j]; if (posOther[bv] < 0 && a[ai] == bv) ai++; }
   return ai == a2 ? 1 : 2;
 }
 
 // Exact admissible suffix scores from unique anchors (Fenwick LIS).
+// posOther[id] = unique position in b (or -1 if not unique on both sides).
 // remU[i] = unique lines in a[i..]; maxScore[i] = best suffix score (2 per
-// matched unique anchor, gap-adjusted). Ported from v2's computeSideScore16.
+// matched unique anchor, gap-adjusted). Bit-for-bit identical to v4.
 static int compute_side_score(const int32_t *a, int32_t n, const int32_t *b, int32_t m,
-                              const uint8_t *isUniq, const int32_t *posOther,
+                              const int32_t *posOther,
                               int32_t *remU, int32_t *maxScore) {
   int32_t *bit = (int32_t *)calloc((size_t)(m + 2), sizeof(int32_t));
   if (!bit) return ERR_OOM;
   int32_t uCount = 0, prevU = -1, prevV = 0, prevDp = 0, bestSuf = 0;
   for (int32_t i = n - 1; i >= 0; i--) {
-    int32_t id = a[i];
-    if (isUniq[id]) {
+    int32_t v = posOther[a[i]];
+    if (v >= 0) {
       uCount++;
-      int32_t v = posOther[id];
       int32_t best;
       if (prevU >= 0) {
         int32_t ct = 3;
         if (prevV > v) {
           if (prevU - i == 1 && prevV - v == 1) ct = 0;
           else if (prevU - i == 2 && prevV - v == 2 && a[i + 1] == b[v + 1]) ct = 0;
-          else ct = gap_cost_cap2(a, i + 1, prevU, b, v + 1, prevV, isUniq);
+          else ct = gap_cost_cap2(a, i + 1, prevU, b, v + 1, prevV, posOther);
         }
         if (ct == 0 && prevDp == bestSuf) best = 2 + prevDp;
         else {
@@ -670,8 +758,14 @@ static int compute_side_score(const int32_t *a, int32_t n, const int32_t *b, int
           best = 2 + mx;
           if (ct < 3) { int32_t cand = 2 - ct + prevDp; if (cand > best) best = cand; }
         }
-        int32_t idx = m - prevV;
-        while (idx <= m) { if (prevDp > bit[idx]) bit[idx] = prevDp; else break; idx += idx & -idx; }
+        // Exact deferred Fenwick insert: when prevV == v + 1 and best >= prevDp + 2,
+        // no unique anchor can fall strictly between v and prevV, and for any v' < v
+        // the immediate prev path gives >= 2 - 2 + best >= 2 + prevDp (and later
+        // anchors see bit[m-v] >= best > prevDp). Bit-for-bit identical output.
+        if (!(prevV == v + 1 && best >= prevDp + 2)) {
+          int32_t idx = m - prevV;
+          while (idx <= m) { if (prevDp > bit[idx]) bit[idx] = prevDp; else break; idx += idx & -idx; }
+        }
       } else best = 2;
       if (best > bestSuf) bestSuf = best;
       prevU = i; prevV = v; prevDp = best;
@@ -738,17 +832,17 @@ done_beam:
 
 // h-guided sliding-beam forward Myers: same, but the beam recenters on the
 // diagonal with the lowest admissible remaining cost h (ties: furthest).
-static int32_t h_guided_beam_ub(const int32_t *a, int32_t n, const int32_t *b, int32_t m,
-                                int32_t v0, int32_t halfBeam,
-                                const int32_t *remUA, const int32_t *maxScoreA,
-                                const int32_t *remUB, const int32_t *maxScoreB) {
+static int32_t h_guided_beam_ub_scalar(const int32_t *a, int32_t n, const int32_t *b, int32_t m,
+                                       int32_t v0, int32_t halfBeam,
+                                       const int32_t *remUA, const int32_t *maxScoreA,
+                                       const int32_t *remUB, const int32_t *maxScoreB) {
   int32_t delta = n - m;
   int32_t maxD = n + m < 16384 ? n + m : 16384;
   int32_t W = halfBeam * 2 + 4;
-  int32_t *prev = (int32_t *)malloc((size_t)W * sizeof(int32_t));
-  int32_t *curr = (int32_t *)malloc((size_t)W * sizeof(int32_t));
-  if (!prev || !curr) { free(prev); free(curr); return n + m; }
-  for (int32_t i = 0; i < W; i++) prev[i] = curr[i] = -1;
+  int32_t stack_buf[64];
+  int32_t *prev = (W <= 32) ? stack_buf : (int32_t *)malloc((size_t)W * sizeof(int32_t));
+  int32_t *curr = (W <= 32) ? (stack_buf + 32) : (int32_t *)malloc((size_t)W * sizeof(int32_t));
+  if (!prev || !curr) { if (W > 32) { free(prev); free(curr); } return n + m; }
   prev[0] = v0;
   int32_t pMinK = 0, pMaxK = 0;
   int32_t ret = n + m;
@@ -790,8 +884,146 @@ static int32_t h_guided_beam_ub(const int32_t *a, int32_t n, const int32_t *b, i
     pMinK = nMinK; pMaxK = nMaxK;
   }
 done_hbeam:
-  free(prev); free(curr);
+  if (W > 32) { free(prev); free(curr); }
   return ret;
+}
+
+#if defined(__x86_64__)
+__attribute__((target("avx2")))
+static int32_t h_guided_beam_ub_avx2(const int32_t *a, int32_t n, const int32_t *b, int32_t m,
+                                     int32_t v0, int32_t halfBeam,
+                                     const int32_t *remUA, const int32_t *maxScoreA,
+                                     const int32_t *remUB, const int32_t *maxScoreB) {
+  int32_t delta = n - m;
+  int32_t maxD = n + m < 16384 ? n + m : 16384;
+  int32_t W = halfBeam * 2 + 4;
+  int32_t stack_buf[64];
+  int32_t *prev = (W <= 32) ? stack_buf : (int32_t *)malloc((size_t)W * sizeof(int32_t));
+  int32_t *curr = (W <= 32) ? (stack_buf + 32) : (int32_t *)malloc((size_t)W * sizeof(int32_t));
+  if (!prev || !curr) { if (W > 32) { free(prev); free(curr); } return n + m; }
+  prev[0] = v0;
+  int32_t pMinK = 0, pMaxK = 0;
+  int32_t ret = n + m;
+  const __m256i vone  = _mm256_set1_epi32(1);
+  const __m256i vn    = _mm256_set1_epi32(n);
+  const __m256i vstep = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+  const __m256i v16   = _mm256_set1_epi32(16);
+  for (int32_t d = 1; d <= maxD; d++) {
+    int32_t kMin = pMinK - 1, kMax = pMaxK + 1;
+    if (kMin < -m) { kMin = -m; if (((kMin + d) & 1) != 0) kMin++; }
+    if (kMax > n) { kMax = n; if (((kMax + d) & 1) != 0) kMax--; }
+    int32_t pCnt = ((pMaxK - pMinK) >> 1) + 1;
+    int32_t pIdx = (kMin + 1 - pMinK) >> 1;
+    int32_t cCnt = ((kMax - kMin) >> 1) + 1;
+    int32_t bestH = 1073741824, bestScore = -1, bestK = kMin;
+    int32_t cIdx = 0;
+    if (cIdx < cCnt && pIdx == 0) {
+      int32_t k = kMin;
+      int32_t xIns = prev[0];
+      int32_t xLimit = n < m + k ? n : m + k;
+      int32_t x = (xIns >= 0 && xIns <= xLimit) ? xIns : -1;
+      if (x >= 0) {
+        int32_t y = x - k;
+        while (x < xLimit && a[x] == b[y]) { x++; y++; }
+        curr[0] = x;
+        if (k == delta && x == n) { ret = d; goto done_hbeam_avx2; }
+        int32_t scA = maxScoreA[x], scB = maxScoreB[y];
+        int32_t h = remUA[x] + remUB[y] - (scA < scB ? scA : scB);
+        int32_t diffK = delta - k; int32_t absD = diffK < 0 ? -diffK : diffK;
+        if (absD > h) h = absD;
+        int32_t score = x + y;
+        if (h < bestH || (h == bestH && score > bestScore)) { bestH = h; bestScore = score; bestK = k; }
+      } else curr[0] = -1;
+      cIdx++; pIdx++;
+    }
+    int32_t midEnd = pCnt - pIdx + cIdx;
+    if (midEnd > cCnt) midEnd = cCnt;
+    if (pIdx >= 1 && cIdx + 8 <= midEnd) {
+      int32_t k0 = kMin + 2 * cIdx;
+      __m256i vk = _mm256_add_epi32(_mm256_set1_epi32(k0), vstep);
+      __m256i vmk = _mm256_add_epi32(_mm256_set1_epi32(m + k0), vstep);
+      int32_t xs[8] __attribute__((aligned(32)));
+      int32_t ys[8] __attribute__((aligned(32)));
+      int32_t lims[8] __attribute__((aligned(32)));
+      for (; cIdx + 8 <= midEnd; cIdx += 8, pIdx += 8) {
+        __m256i pvD = _mm256_loadu_si256((const __m256i *)(prev + pIdx - 1));
+        __m256i pvI = _mm256_loadu_si256((const __m256i *)(prev + pIdx));
+        __m256i vlim = _mm256_min_epi32(vn, vmk);
+        __m256i vlim1 = _mm256_add_epi32(vlim, vone);
+        __m256i delBad = _mm256_cmpeq_epi32(_mm256_min_epu32(pvD, vn), vn);
+        __m256i delX   = _mm256_or_si256(_mm256_add_epi32(pvD, vone), delBad);
+        __m256i insBad = _mm256_cmpeq_epi32(_mm256_min_epu32(pvI, vlim1), vlim1);
+        __m256i insX   = _mm256_or_si256(pvI, insBad);
+        __m256i vX     = _mm256_max_epi32(delX, insX);
+        __m256i vY     = _mm256_sub_epi32(vX, vk);
+        _mm256_store_si256((__m256i *)xs, vX);
+        _mm256_store_si256((__m256i *)ys, vY);
+        _mm256_store_si256((__m256i *)lims, vlim);
+        int32_t k = kMin + 2 * cIdx;
+        for (int t = 0; t < 8; t++, k += 2) {
+          int32_t x = xs[t];
+          if (x >= 0) {
+            int32_t y = ys[t], xLimit = lims[t];
+            if (__builtin_expect(x < xLimit && a[x] == b[y], 0)) {
+              do { x++; y++; } while (x < xLimit && a[x] == b[y]);
+            }
+            curr[cIdx + t] = x;
+            if (k == delta && x == n) { ret = d; goto done_hbeam_avx2; }
+            int32_t scA = maxScoreA[x], scB = maxScoreB[y];
+            int32_t h = remUA[x] + remUB[y] - (scA < scB ? scA : scB);
+            int32_t diffK = delta - k; int32_t absD = diffK < 0 ? -diffK : diffK;
+            if (absD > h) h = absD;
+            int32_t score = x + y;
+            if (h < bestH || (h == bestH && score > bestScore)) { bestH = h; bestScore = score; bestK = k; }
+          } else curr[cIdx + t] = -1;
+        }
+        vk = _mm256_add_epi32(vk, v16);
+        vmk = _mm256_add_epi32(vmk, v16);
+      }
+    }
+    for (; cIdx < cCnt; cIdx++, pIdx++) {
+      int32_t k = kMin + 2 * cIdx;
+      int32_t xPrev = (pIdx - 1 >= 0 && pIdx - 1 < pCnt) ? prev[pIdx - 1] : -1;
+      int32_t xIns  = (pIdx >= 0 && pIdx < pCnt) ? prev[pIdx] : -1;
+      int32_t xLimit = n < m + k ? n : m + k;
+      int32_t cd = (xPrev >= 0 && xPrev < n) ? xPrev + 1 : -1;
+      int32_t ci = (xIns >= 0 && xIns <= xLimit) ? xIns : -1;
+      int32_t x = cd >= ci ? cd : ci;
+      if (x >= 0) {
+        int32_t y = x - k;
+        while (x < xLimit && a[x] == b[y]) { x++; y++; }
+        curr[cIdx] = x;
+        if (k == delta && x == n) { ret = d; goto done_hbeam_avx2; }
+        int32_t scA = maxScoreA[x], scB = maxScoreB[y];
+        int32_t h = remUA[x] + remUB[y] - (scA < scB ? scA : scB);
+        int32_t diffK = delta - k; int32_t absD = diffK < 0 ? -diffK : diffK;
+        if (absD > h) h = absD;
+        int32_t score = x + y;
+        if (h < bestH || (h == bestH && score > bestScore)) { bestH = h; bestScore = score; bestK = k; }
+      } else curr[cIdx] = -1;
+    }
+    if (bestScore < 0) goto done_hbeam_avx2;
+    int32_t nMinK = bestK - halfBeam * 2; if (nMinK < kMin) nMinK = kMin;
+    int32_t nMaxK = bestK + halfBeam * 2; if (nMaxK > kMax) nMaxK = kMax;
+    int32_t sOff = (nMinK - kMin) >> 1;
+    int32_t cnt = ((nMaxK - nMinK) >> 1) + 1;
+    memcpy(prev, curr + sOff, (size_t)cnt * sizeof(int32_t));
+    pMinK = nMinK; pMaxK = nMaxK;
+  }
+done_hbeam_avx2:
+  if (W > 32) { free(prev); free(curr); }
+  return ret;
+}
+#endif
+
+static int32_t h_guided_beam_ub(const int32_t *a, int32_t n, const int32_t *b, int32_t m,
+                                int32_t v0, int32_t halfBeam,
+                                const int32_t *remUA, const int32_t *maxScoreA,
+                                const int32_t *remUB, const int32_t *maxScoreB) {
+#if defined(__x86_64__)
+  if (cpu_has_avx2()) return h_guided_beam_ub_avx2(a, n, b, m, v0, halfBeam, remUA, maxScoreA, remUB, maxScoreB);
+#endif
+  return h_guided_beam_ub_scalar(a, n, b, m, v0, halfBeam, remUA, maxScoreA, remUB, maxScoreB);
 }
 
 // Admissible remaining-cost bound at reduced position (x, y) on diagonal k.
@@ -807,11 +1039,12 @@ static inline int32_t h_bound(int32_t x, int32_t y, int32_t k, int32_t delta, in
   return h;
 }
 
-// Myers V-trace: rows d=0..D, row d holds d+1 entries for k=-d..d step 2.
-// V[d][j] (j=(k+d)/2) = X (old lines consumed) after the snake, or -1 dead.
+// Myers V-trace: compressed rows d=0..D. Row d packs only its post-trim
+// window [row_jmin[d]..row_jmax[d]] starting at v[row_off[d]], so entry j
+// sits at v[row_off[d] + (j - row_jmin[d])].
 typedef struct {
-  int32_t *v;      // flat rows
-  size_t *row_off; // row_off[d] = d*(d+1)/2
+  int32_t *v;      // flat compressed rows
+  size_t *row_off; // row_off[d] = physical start of row_jmin[d] in v
   int32_t *row_jmin, *row_jmax; // computed (post-trim) j window per row
   int32_t D;       // final edit distance
   int32_t n, m;    // reduced lengths
@@ -821,29 +1054,28 @@ typedef struct {
 
 // Exact greedy Myers (makefun-diff rule) on id arrays a[0..n), b[0..m),
 // with U-diamond window restriction and admissible-bound boundary trimming.
-// v0 = the d=0 snake length; U >= D* a valid upper bound; when remUA is NULL
-// no bound trimming is done (U still restricts the window).
-// Returns OK and fills *tr (caller frees tr->v, tr->row_off, tr->row_jmin,
-// tr->row_jmax), or NEED_FALLBACK when the trace would exceed the cap.
-static int myers_forward(const int32_t *a, int32_t n, const int32_t *b, int32_t m,
-                         int32_t v0, int32_t U,
-                         const int32_t *remUA, const int32_t *maxScoreA,
-                         const int32_t *remUB, const int32_t *maxScoreB,
-                         Trace *tr) {
+// Scalar fallback (compressed row storage, byte-identical to AVX2 path).
+static int myers_forward_scalar(const int32_t *a, int32_t n, const int32_t *b, int32_t m,
+                                int32_t v0, int32_t U,
+                                const int32_t *remUA, const int32_t *maxScoreA,
+                                const int32_t *remUB, const int32_t *maxScoreB,
+                                Trace *tr) {
   const int32_t delta = n - m;
   const int32_t absDelta = delta < 0 ? -delta : delta;
   const int32_t uMax = (delta + U) >> 1;
   const int hasBounds = remUA != NULL;
-  size_t cap_entries = (size_t)1 << 21; // 2M int32 = 8MB pre-sized, no realloc churn
+  size_t cap_entries = (size_t)1 << 18; // 256K int32 = 1MB (compressed rows)
   int32_t *v = (int32_t *)malloc(cap_entries * sizeof(int32_t));
   if (!v) return ERR_OOM;
-  size_t ro_cap = 64, ro_n = 0;
+  size_t ro_cap = (U > 64 && U < 65536) ? (size_t)U + 16 : 64;
+  size_t ro_n = 0;
   size_t *row_off = (size_t *)malloc(ro_cap * sizeof(size_t));
   int32_t *row_jmin = (int32_t *)malloc(ro_cap * sizeof(int32_t));
   int32_t *row_jmax = (int32_t *)malloc(ro_cap * sizeof(int32_t));
   if (!row_off || !row_jmin || !row_jmax) { free(v); free(row_off); free(row_jmin); free(row_jmax); return ERR_OOM; }
   row_off[0] = 0; row_jmin[0] = 0; row_jmax[0] = 0; ro_n = 1;
   v[0] = v0;
+  size_t v_used = 1;
   if (v0 == n && v0 == m) {
     tr->v = v; tr->row_off = row_off; tr->row_jmin = row_jmin; tr->row_jmax = row_jmax;
     tr->D = 0; tr->n = n; tr->m = m;
@@ -860,9 +1092,15 @@ static int myers_forward(const int32_t *a, int32_t n, const int32_t *b, int32_t 
       if (!nr || !nj || !nx) { free(v); free(nr ? nr : row_off); free(nj ? nj : row_jmin); free(nx ? nx : row_jmax); return ERR_OOM; }
       row_off = nr; row_jmin = nj; row_jmax = nx;
     }
-    row_off[d] = row_off[d - 1] + (size_t)d;
-    ro_n++;
-    size_t need = row_off[d] + (size_t)(d + 1);
+    int32_t jMin = d > m ? ((d - m + 1) >> 1) : 0;
+    int32_t uMin = (delta + 2 * d - U + 1) >> 1;
+    if (uMin > jMin) jMin = uMin;
+    if (prevJMin > jMin) jMin = prevJMin;
+    int32_t jMax = d > n ? ((d + n) >> 1) : d;
+    if (uMax < jMax) jMax = uMax;
+    if (prevJMax + 1 < jMax) jMax = prevJMax + 1;
+    int32_t rlen = jMax >= jMin ? (jMax - jMin + 1) : 0;
+    size_t need = v_used + (size_t)rlen;
     if (need > cap_entries) {
       size_t nc = cap_entries * 2;
       while (nc < need) nc *= 2;
@@ -871,31 +1109,16 @@ static int myers_forward(const int32_t *a, int32_t n, const int32_t *b, int32_t 
       if (!nv) { free(v); free(row_off); free(row_jmin); free(row_jmax); return ERR_OOM; }
       v = nv; cap_entries = nc;
     }
-    size_t base = row_off[d];
-    size_t prev = row_off[d - 1];
-    int32_t jMin = d > m ? ((d - m + 1) >> 1) : 0;
-    int32_t uMin = (delta + 2 * d - U + 1) >> 1;
-    if (uMin > jMin) jMin = uMin;
-    if (prevJMin > jMin) jMin = prevJMin;
-    int32_t jMax = d > n ? ((d + n) >> 1) : d;
-    if (uMax < jMax) jMax = uMax;
-    if (prevJMax + 1 < jMax) jMax = prevJMax + 1;
-    // The j window is already clamped to [prevJMin, prevJMax+1] above,
-    // so the range checks are constant per segment: the first cell (if it
-    // is prevJMin, within the previous row) is insertion-only, the last
-    // cell (if it is prevJMax+1, past the previous row) is deletion-only,
-    // and the middle cells can take either predecessor. Inside the middle
-    // loop only the data checks remain, as cmov-friendly selects with a
-    // NEG sentinel (a valid X is always >= 0; deletion still wins ties,
-    // exactly as the reference). Every cell in [jMin..jMax] is written,
-    // exactly like the original loop (including the -1 for a cell whose
-    // predecessors are both out of range).
-#define NEGX (-1000000)
+    size_t phys_base = v_used;
+    size_t phys_prev = row_off[d - 1];
+    const int32_t *vprev = v + phys_prev;
+    int32_t *vbase = v + phys_base;
+    int32_t jMin0 = jMin;
     int32_t j = jMin;
+#define NEGX (-1000000)
     if (j <= jMax && j == prevJMin && j <= prevJMax) {
-      // insertion-only cell
       int32_t k = 2 * j - d;
-      int32_t pv = v[prev + j];
+      int32_t pv = vprev[0];
       int32_t X = (pv >= 0 && pv - (k + 1) < m) ? pv : -1;
       if (X >= 0) {
         int32_t Y = X - k;
@@ -908,18 +1131,19 @@ static int myers_forward(const int32_t *a, int32_t n, const int32_t *b, int32_t 
 #endif
         }
       }
-      v[base + j] = X;
+      vbase[j - jMin0] = X;
       j++;
     }
     int32_t jMidEnd = jMax < prevJMax ? jMax : prevJMax;
     for (; j <= jMidEnd; j++) {
       int32_t k = 2 * j - d;
-      int32_t pvD = v[prev + j - 1];
-      int32_t pvI = v[prev + j];
+      int32_t pi = j - prevJMin;
+      int32_t pvD = vprev[pi - 1];
+      int32_t pvI = vprev[pi];
       int32_t delX = (pvD >= 0 && pvD < n) ? pvD + 1 : NEGX;
       int32_t insX = (pvI >= 0 && pvI - (k + 1) < m) ? pvI : NEGX;
       int32_t X = delX >= insX ? delX : insX;
-      if (X < 0) { v[base + j] = -1; continue; }
+      if (X < 0) { vbase[j - jMin0] = -1; continue; }
       int32_t Y = X - k;
 #ifdef DIFF_DEBUG
       dbg_cells++;
@@ -929,14 +1153,12 @@ static int myers_forward(const int32_t *a, int32_t n, const int32_t *b, int32_t 
         dbg_snake++;
 #endif
       }
-      v[base + j] = X;
+      vbase[j - jMin0] = X;
     }
     if (j <= jMax) {
-      // last cell: deletion-only when it is prevJMax+1 past the previous
-      // row; otherwise (empty previous row) it has no predecessor.
       if (j == prevJMax + 1 && j > prevJMin) {
         int32_t k = 2 * j - d;
-        int32_t pv = v[prev + j - 1];
+        int32_t pv = vprev[j - 1 - prevJMin];
         int32_t X = (pv >= 0 && pv < n) ? pv + 1 : -1;
         if (X >= 0) {
           int32_t Y = X - k;
@@ -949,37 +1171,40 @@ static int myers_forward(const int32_t *a, int32_t n, const int32_t *b, int32_t 
 #endif
           }
         }
-        v[base + j] = X;
+        vbase[j - jMin0] = X;
       } else {
-        v[base + j] = -1;
+        vbase[j - jMin0] = -1;
       }
     }
 #undef NEGX
     if (hasBounds) {
       while (jMin <= jMax) {
-        int32_t x = v[base + jMin];
+        int32_t x = vbase[jMin - jMin0];
         if (x < 0) { jMin++; continue; }
         int32_t kk = 2 * jMin - d;
         int32_t y = x - kk;
         int32_t h = h_bound(x, y, kk, delta, n, m, remUA, maxScoreA, remUB, maxScoreB);
-        if (d + h > U) { v[base + jMin] = -1; jMin++; }
+        if (d + h > U) { vbase[jMin - jMin0] = -1; jMin++; }
         else break;
       }
       while (jMax >= jMin) {
-        int32_t x = v[base + jMax];
+        int32_t x = vbase[jMax - jMin0];
         if (x < 0) { jMax--; continue; }
         int32_t kk = 2 * jMax - d;
         int32_t y = x - kk;
         int32_t h = h_bound(x, y, kk, delta, n, m, remUA, maxScoreA, remUB, maxScoreB);
-        if (d + h > U) { v[base + jMax] = -1; jMax--; }
+        if (d + h > U) { vbase[jMax - jMin0] = -1; jMax--; }
         else break;
       }
     }
+    row_off[d] = (jMax >= jMin) ? (phys_base + (size_t)(jMin - jMin0)) : phys_base;
     row_jmin[d] = jMin;
     row_jmax[d] = jMax;
+    ro_n++;
+    v_used = (jMax >= jMin) ? (row_off[d] + (size_t)(jMax - jMin + 1)) : phys_base;
     if (d >= absDelta && ((d - delta) & 1) == 0) {
       int32_t jT = (delta + d) >> 1;
-      if (jT >= jMin && jT <= jMax && v[base + jT] == n) { D = d; break; }
+      if (jT >= jMin && jT <= jMax && vbase[jT - jMin0] == n) { D = d; break; }
     }
     prevJMin = jMin;
     prevJMax = jMax;
@@ -990,108 +1215,343 @@ static int myers_forward(const int32_t *a, int32_t n, const int32_t *b, int32_t 
   return OK;
 }
 
-// Backtrace the trace into ops (kind/a/b) in forward order.
-// kind: 0=KEEP (a=old idx, b=new idx), 1=DEL (a=old idx), 2=INS (b=new idx).
-// Returns OK; *ops_* arrays allocated (caller frees).
-static int myers_backtrace(const int32_t *a, int32_t n, const int32_t *b, int32_t m,
-                           const Trace *tr, uint8_t **ops_kind, int32_t **ops_a, int32_t **ops_b, int32_t *ops_n) {
-  (void)a; (void)b;
-  int32_t cap = n + m + 16;
-  uint8_t *kind = (uint8_t *)malloc((size_t)cap);
-  int32_t *oa = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
-  int32_t *ob = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
-  if (!kind || !oa || !ob) { free(kind); free(oa); free(ob); return ERR_OOM; }
-  int32_t cnt = 0;
-#define PUSH(k, av, bv) do { if (cnt == cap) { cap *= 2; uint8_t *nk = (uint8_t *)realloc(kind, (size_t)cap); int32_t *na = (int32_t *)realloc(oa, (size_t)cap * sizeof(int32_t)); int32_t *nb = (int32_t *)realloc(ob, (size_t)cap * sizeof(int32_t)); if (!nk || !na || !nb) { free(kind); free(oa); free(ob); return ERR_OOM; } kind = nk; oa = na; ob = nb; } kind[cnt] = (uint8_t)(k); oa[cnt] = (av); ob[cnt] = (bv); cnt++; } while (0)
-  int32_t D = tr->D;
-  int32_t X = n, k = n - m;
-  int32_t d = D;
+#if defined(__x86_64__)
+// AVX2 Myers forward: 8x int32 SIMD max-select + bounds check, scalar snake.
+// Compressed row storage; byte-identical trace to myers_forward_scalar.
+__attribute__((target("avx2")))
+static int myers_forward_avx2(const int32_t *a, int32_t n, const int32_t *b, int32_t m,
+                              int32_t v0, int32_t U,
+                              const int32_t *remUA, const int32_t *maxScoreA,
+                              const int32_t *remUB, const int32_t *maxScoreB,
+                              Trace *tr) {
+  const int32_t delta = n - m;
+  const int32_t absDelta = delta < 0 ? -delta : delta;
+  const int32_t uMax = (delta + U) >> 1;
+  const int hasBounds = remUA != NULL;
+  size_t cap_entries = (size_t)1 << 18; // 256K int32 = 1MB (compressed rows)
+  int32_t *v = (int32_t *)malloc(cap_entries * sizeof(int32_t));
+  if (!v) return ERR_OOM;
+  size_t ro_cap = (U > 64 && U < 65536) ? (size_t)U + 16 : 64;
+  size_t ro_n = 0;
+  size_t *row_off = (size_t *)malloc(ro_cap * sizeof(size_t));
+  int32_t *row_jmin = (int32_t *)malloc(ro_cap * sizeof(int32_t));
+  int32_t *row_jmax = (int32_t *)malloc(ro_cap * sizeof(int32_t));
+  if (!row_off || !row_jmin || !row_jmax) { free(v); free(row_off); free(row_jmin); free(row_jmax); return ERR_OOM; }
+  row_off[0] = 0; row_jmin[0] = 0; row_jmax[0] = 0; ro_n = 1;
+  v[0] = v0;
+  size_t v_used = 1;
+  if (v0 == n && v0 == m) {
+    tr->v = v; tr->row_off = row_off; tr->row_jmin = row_jmin; tr->row_jmax = row_jmax;
+    tr->D = 0; tr->n = n; tr->m = m;
+    return OK;
+  }
+  const __m256i vone  = _mm256_set1_epi32(1);
+  const __m256i vn    = _mm256_set1_epi32(n);
+  const __m256i vm    = _mm256_set1_epi32(m);
+  const __m256i vstep = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+  const __m256i v16   = _mm256_set1_epi32(16);
+  int32_t D = -1;
+  int32_t prevJMin = 0, prevJMax = 0;
+  for (int32_t d = 1; d <= n + m; d++) {
+    if (ro_n == ro_cap) {
+      ro_cap *= 2;
+      size_t *nr = (size_t *)realloc(row_off, ro_cap * sizeof(size_t));
+      int32_t *nj = (int32_t *)realloc(row_jmin, ro_cap * sizeof(int32_t));
+      int32_t *nx = (int32_t *)realloc(row_jmax, ro_cap * sizeof(int32_t));
+      if (!nr || !nj || !nx) { free(v); free(nr ? nr : row_off); free(nj ? nj : row_jmin); free(nx ? nx : row_jmax); return ERR_OOM; }
+      row_off = nr; row_jmin = nj; row_jmax = nx;
+    }
+    int32_t jMin = d > m ? ((d - m + 1) >> 1) : 0;
+    int32_t uMin = (delta + 2 * d - U + 1) >> 1;
+    if (uMin > jMin) jMin = uMin;
+    if (prevJMin > jMin) jMin = prevJMin;
+    int32_t jMax = d > n ? ((d + n) >> 1) : d;
+    if (uMax < jMax) jMax = uMax;
+    if (prevJMax + 1 < jMax) jMax = prevJMax + 1;
+    int32_t rlen = jMax >= jMin ? (jMax - jMin + 1) : 0;
+    size_t need = v_used + (size_t)rlen;
+    if (need > cap_entries) {
+      size_t nc = cap_entries * 2;
+      while (nc < need) nc *= 2;
+      if (nc > VTRACE_MAX_ENTRIES) { free(v); free(row_off); free(row_jmin); free(row_jmax); return NEED_FALLBACK; }
+      int32_t *nv = (int32_t *)realloc(v, nc * sizeof(int32_t));
+      if (!nv) { free(v); free(row_off); free(row_jmin); free(row_jmax); return ERR_OOM; }
+      v = nv; cap_entries = nc;
+    }
+    size_t phys_base = v_used;
+    size_t phys_prev = row_off[d - 1];
+    const int32_t *vprev = v + phys_prev;
+    int32_t *vbase = v + phys_base;
+    int32_t jMin0 = jMin;
+    int32_t j = jMin;
+    if (j <= jMax && j == prevJMin && j <= prevJMax) {
+      int32_t k = 2 * j - d;
+      int32_t pv = vprev[0];
+      int32_t X = (pv >= 0 && pv - (k + 1) < m) ? pv : -1;
+      if (X >= 0) {
+        int32_t Y = X - k;
+#ifdef DIFF_DEBUG
+        dbg_cells++;
+#endif
+        while (X < n && Y < m && a[X] == b[Y]) { X++; Y++;
+#ifdef DIFF_DEBUG
+          dbg_snake++;
+#endif
+        }
+      }
+      vbase[j - jMin0] = X;
+      j++;
+    }
+    int32_t jMidEnd = jMax < prevJMax ? jMax : prevJMax;
+    if (j + 7 <= jMidEnd) {
+      int32_t k0 = 2 * j - d;
+      __m256i vk = _mm256_add_epi32(_mm256_set1_epi32(k0), vstep);
+      __m256i vmk1 = _mm256_add_epi32(_mm256_set1_epi32(m + k0 + 1), vstep);
+      int32_t xs[8] __attribute__((aligned(32)));
+      int32_t ys[8] __attribute__((aligned(32)));
+      int32_t pi = j - prevJMin;
+      int32_t bi = j - jMin0;
+      for (; j + 7 <= jMidEnd; j += 8, pi += 8, bi += 8) {
+        __m256i pvD = _mm256_loadu_si256((const __m256i *)(vprev + pi - 1));
+        __m256i pvI = _mm256_loadu_si256((const __m256i *)(vprev + pi));
+        __m256i delBad = _mm256_cmpeq_epi32(_mm256_min_epu32(pvD, vn), vn);
+        __m256i delX   = _mm256_or_si256(_mm256_add_epi32(pvD, vone), delBad);
+        __m256i insBad = _mm256_cmpeq_epi32(_mm256_min_epu32(pvI, vmk1), vmk1);
+        __m256i insX   = _mm256_or_si256(pvI, insBad);
+        __m256i vX     = _mm256_max_epi32(delX, insX);
+        __m256i vY     = _mm256_sub_epi32(vX, vk);
+        _mm256_storeu_si256((__m256i *)(vbase + bi), vX);
+        __m256i oob    = _mm256_or_si256(
+                            _mm256_cmpeq_epi32(_mm256_min_epu32(vX, vn), vn),
+                            _mm256_cmpeq_epi32(_mm256_min_epu32(vY, vm), vm));
+        uint32_t oobm  = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(oob));
+        if (oobm != 0xFFu) {
+          _mm256_store_si256((__m256i *)xs, vX);
+          _mm256_store_si256((__m256i *)ys, vY);
+          if (__builtin_expect(oobm == 0u, 1)) {
+            for (int t = 0; t < 8; t++) {
+              int32_t x = xs[t], y = ys[t];
+              if (__builtin_expect(a[x] == b[y], 0)) {
+                do { x++; y++; } while (x < n && y < m && a[x] == b[y]);
+                vbase[bi + t] = x;
+              }
+            }
+          } else {
+            uint32_t bm = oobm ^ 0xFFu;
+            do {
+              unsigned t = (unsigned)__builtin_ctz(bm);
+              bm &= bm - 1;
+              int32_t x = xs[t], y = ys[t];
+              if (__builtin_expect(a[x] == b[y], 0)) {
+                do { x++; y++; } while (x < n && y < m && a[x] == b[y]);
+                vbase[bi + t] = x;
+              }
+            } while (bm);
+          }
+        }
+        vk = _mm256_add_epi32(vk, v16);
+        vmk1 = _mm256_add_epi32(vmk1, v16);
+      }
+    }
+    for (; j <= jMidEnd; j++) {
+      int32_t k = 2 * j - d;
+      int32_t pi = j - prevJMin;
+      int32_t pvD = vprev[pi - 1];
+      int32_t pvI = vprev[pi];
+      int32_t delX = (pvD >= 0 && pvD < n) ? pvD + 1 : -1;
+      int32_t insX = (pvI >= 0 && pvI - (k + 1) < m) ? pvI : -1;
+      int32_t X = delX >= insX ? delX : insX;
+      if (X < 0) { vbase[j - jMin0] = -1; continue; }
+      int32_t Y = X - k;
+#ifdef DIFF_DEBUG
+      dbg_cells++;
+#endif
+      while (X < n && Y < m && a[X] == b[Y]) { X++; Y++;
+#ifdef DIFF_DEBUG
+        dbg_snake++;
+#endif
+      }
+      vbase[j - jMin0] = X;
+    }
+    if (j <= jMax) {
+      if (j == prevJMax + 1 && j > prevJMin) {
+        int32_t k = 2 * j - d;
+        int32_t pv = vprev[j - 1 - prevJMin];
+        int32_t X = (pv >= 0 && pv < n) ? pv + 1 : -1;
+        if (X >= 0) {
+          int32_t Y = X - k;
+#ifdef DIFF_DEBUG
+          dbg_cells++;
+#endif
+          while (X < n && Y < m && a[X] == b[Y]) { X++; Y++;
+#ifdef DIFF_DEBUG
+            dbg_snake++;
+#endif
+          }
+        }
+        vbase[j - jMin0] = X;
+      } else {
+        vbase[j - jMin0] = -1;
+      }
+    }
+    if (hasBounds) {
+      while (jMin <= jMax) {
+        int32_t x = vbase[jMin - jMin0];
+        if (x < 0) { jMin++; continue; }
+        int32_t kk = 2 * jMin - d;
+        int32_t y = x - kk;
+        int32_t h = h_bound(x, y, kk, delta, n, m, remUA, maxScoreA, remUB, maxScoreB);
+        if (d + h > U) { vbase[jMin - jMin0] = -1; jMin++; }
+        else break;
+      }
+      while (jMax >= jMin) {
+        int32_t x = vbase[jMax - jMin0];
+        if (x < 0) { jMax--; continue; }
+        int32_t kk = 2 * jMax - d;
+        int32_t y = x - kk;
+        int32_t h = h_bound(x, y, kk, delta, n, m, remUA, maxScoreA, remUB, maxScoreB);
+        if (d + h > U) { vbase[jMax - jMin0] = -1; jMax--; }
+        else break;
+      }
+    }
+    row_off[d] = (jMax >= jMin) ? (phys_base + (size_t)(jMin - jMin0)) : phys_base;
+    row_jmin[d] = jMin;
+    row_jmax[d] = jMax;
+    ro_n++;
+    v_used = (jMax >= jMin) ? (row_off[d] + (size_t)(jMax - jMin + 1)) : phys_base;
+    if (d >= absDelta && ((d - delta) & 1) == 0) {
+      int32_t jT = (delta + d) >> 1;
+      if (jT >= jMin && jT <= jMax && vbase[jT - jMin0] == n) { D = d; break; }
+    }
+    prevJMin = jMin;
+    prevJMax = jMax;
+  }
+  if (D < 0) { free(v); free(row_off); free(row_jmin); free(row_jmax); return -3; }
+  tr->v = v; tr->row_off = row_off; tr->row_jmin = row_jmin; tr->row_jmax = row_jmax;
+  tr->D = D; tr->n = n; tr->m = m;
+  return OK;
+}
+#endif
+
+static int myers_forward(const int32_t *a, int32_t n, const int32_t *b, int32_t m,
+                         int32_t v0, int32_t U,
+                         const int32_t *remUA, const int32_t *maxScoreA,
+                         const int32_t *remUB, const int32_t *maxScoreB,
+                         Trace *tr) {
+#if defined(__x86_64__)
+  if (cpu_has_avx2()) return myers_forward_avx2(a, n, b, m, v0, U, remUA, maxScoreA, remUB, maxScoreB, tr);
+#endif
+  return myers_forward_scalar(a, n, b, m, v0, U, remUA, maxScoreA, remUB, maxScoreB, tr);
+}
+
+typedef struct { int32_t o, p, dels, ins; } Change;
+
+static inline uint8_t *put_u32(uint8_t *w, uint32_t v) {
+  if (v < 10) { *w++ = (uint8_t)('0' + v); return w; }
+  uint8_t tmp[12]; int n = 0;
+  while (v) { tmp[n++] = (uint8_t)('0' + (v % 10)); v /= 10; }
+  while (n--) *w++ = tmp[n];
+  return w;
+}
+
+// Backtrace the trace directly into full-coordinate Change runs (in forward
+// order), eliminating intermediate reduced-op (kind/oa/ob) and full-op
+// (fk/fa/fb) arrays. Every edit between consecutive kept lines merges into
+// one Change {o, p, dels, ins}, identical to makefun-diff's change runs.
+static int myers_backtrace_changes(int32_t nR, int32_t mR, const Trace *tr,
+                                   const int32_t *aMap, const int32_t *bMap,
+                                   int32_t prefix, int32_t n_full, int32_t m_full, int32_t suffix,
+                                   Change **out_ch, int32_t *out_nch, int32_t *out_del, int32_t *out_ins) {
+  int32_t cap = 2048, nch = 0;
+  Change *ch = (Change *)malloc((size_t)cap * sizeof(Change));
+  if (!ch) return ERR_OOM;
+  int32_t deleted = 0, inserted = 0;
+  int32_t nextA = n_full - suffix, nextB = m_full - suffix;
+#define EMIT_CH(co, cp, cd, ci) do { \
+    if (__builtin_expect(nch == cap, 0)) { \
+      cap *= 2; Change *nc = (Change *)realloc(ch, (size_t)cap * sizeof(Change)); \
+      if (!nc) { free(ch); return ERR_OOM; } ch = nc; \
+    } \
+    ch[nch].o = (co); ch[nch].p = (cp); ch[nch].dels = (cd); ch[nch].ins = (ci); nch++; \
+    deleted += (cd); inserted += (ci); \
+  } while (0)
+  int32_t X = nR, k = nR - mR, d = tr->D;
   while (d > 0) {
     size_t prev = tr->row_off[d - 1];
+    int32_t pJMin = tr->row_jmin[d - 1];
+    int32_t pJMax = tr->row_jmax[d - 1];
     int32_t j = (k + d) >> 1;
     int32_t delX = -1, insX = -1;
     int delValid = 0, insValid = 0;
-    if (j - 1 >= tr->row_jmin[d - 1] && j - 1 <= tr->row_jmax[d - 1]) {
-      int32_t pv = tr->v[prev + j - 1];
-      if (pv >= 0 && pv < n) { delValid = 1; delX = pv + 1; }
+    if (j - 1 >= pJMin && j - 1 <= pJMax) {
+      int32_t pv = tr->v[prev + (size_t)(j - 1 - pJMin)];
+      if (pv >= 0 && pv < nR) { delValid = 1; delX = pv + 1; }
     }
-    if (j >= tr->row_jmin[d - 1] && j <= tr->row_jmax[d - 1]) {
-      int32_t pv = tr->v[prev + j];
-      if (pv >= 0 && pv - (k + 1) < m) { insValid = 1; insX = pv; }
+    if (j >= pJMin && j <= pJMax) {
+      int32_t pv = tr->v[prev + (size_t)(j - pJMin)];
+      if (pv >= 0 && pv - (k + 1) < mR) { insValid = 1; insX = pv; }
     }
     int byDel = delValid && (!insValid || delX >= insX);
     int32_t Xpre = byDel ? delX : insX;
-    // snake [Xpre, X): keeps, in reverse
-    for (int32_t xx = X - 1; xx >= Xpre; xx--) PUSH(0, xx, xx - k);
-    if (byDel) { PUSH(1, Xpre - 1, -1); X = Xpre - 1; k = k - 1; }
-    else { PUSH(2, -1, Xpre - k - 1); X = Xpre; k = k + 1; }
+    for (int32_t xx = X - 1; xx >= Xpre; xx--) {
+      int32_t ka = aMap[xx], kb = bMap[xx - k];
+      int32_t dd = nextA - (ka + 1), ii = nextB - (kb + 1);
+      if (__builtin_expect((dd | ii) != 0, 0)) EMIT_CH(ka + 1, kb + 1, dd, ii);
+      nextA = ka; nextB = kb;
+    }
+    if (byDel) { X = Xpre - 1; k = k - 1; }
+    else { X = Xpre; k = k + 1; }
     d--;
   }
-  // row-0 snake [0, X)
-  for (int32_t xx = X - 1; xx >= 0; xx--) PUSH(0, xx, xx);
-  // reverse into forward order
-  for (int32_t i = 0, j2 = cnt - 1; i < j2; i++, j2--) {
-    uint8_t tk = kind[i]; kind[i] = kind[j2]; kind[j2] = tk;
-    int32_t ta = oa[i]; oa[i] = oa[j2]; oa[j2] = ta;
-    int32_t tb = ob[i]; ob[i] = ob[j2]; ob[j2] = tb;
+  for (int32_t xx = X - 1; xx >= 0; xx--) {
+    int32_t ka = aMap[xx], kb = bMap[xx];
+    int32_t dd = nextA - (ka + 1), ii = nextB - (kb + 1);
+    if (__builtin_expect((dd | ii) != 0, 0)) EMIT_CH(ka + 1, kb + 1, dd, ii);
+    nextA = ka; nextB = kb;
   }
-  *ops_kind = kind; *ops_a = oa; *ops_b = ob; *ops_n = cnt;
+  {
+    int32_t dd = nextA - prefix, ii = nextB - prefix;
+    if ((dd | ii) != 0) EMIT_CH(prefix, prefix, dd, ii);
+  }
+#undef EMIT_CH
+  for (int32_t i = 0, j2 = nch - 1; i < j2; i++, j2--) {
+    Change tmp = ch[i]; ch[i] = ch[j2]; ch[j2] = tmp;
+  }
+  *out_ch = ch; *out_nch = nch; *out_del = deleted; *out_ins = inserted;
   return OK;
-#undef PUSH
 }
 
-// Format the patch for one case into out, exactly as makefun-diff's diffPatch.
-// oldLines/newLines: full line tables; ops cover the reduced middle in
-// original-middle coordinates already merged with prefix/suffix keeps:
-// we pass the FULL op list over original line indices (0..n / 0..m).
-// v4: emits through a raw cursor into a pre-reserved buffer (one reserve
-// check per line instead of a buf_put call per byte-run); the emitted
-// bytes are identical to v3's.
+// Format the patch for one case into out from direct Change runs,
+// byte-identical to makefun-diff's diffPatch.
 static int format_patch(const uint8_t *ot, const LineRef *ol, int32_t n,
                         const uint8_t *nt, const LineRef *nl, int32_t m,
-                        const uint8_t *kind, const int32_t *oa, int32_t nops,
+                        const Change *ch, int32_t nch, int32_t deleted, int32_t inserted,
                         Buf *out) {
-  // change runs: {o, p, dels, ins}
-  typedef struct { int32_t o, p, dels, ins; } Change;
-  int32_t nch = 0;
-  Change *ch = (Change *)malloc((size_t)(nops ? nops : 1) * sizeof(Change));
-  if (!ch) return ERR_OOM;
-  int32_t o = 0, p = 0, deleted = 0, inserted = 0;
-  for (int32_t i = 0; i < nops; i++) {
-    if (kind[i] == 0) { o++; p++; continue; }
-    if (nch == 0 || ch[nch - 1].o + ch[nch - 1].dels != o || ch[nch - 1].p + ch[nch - 1].ins != p) {
-      ch[nch].o = o; ch[nch].p = p; ch[nch].dels = 0; ch[nch].ins = 0; nch++;
-    }
-    if (kind[i] == 1) { ch[nch - 1].dels++; o++; deleted++; }
-    else { ch[nch - 1].ins++; p++; inserted++; }
-  }
-  // hunks: merge runs at most 6 kept lines apart
   int32_t nh = 0;
   for (int32_t i = 0; i < nch; i++) {
     if (i > 0 && ch[i].o - (ch[i - 1].o + ch[i - 1].dels) <= 6) continue;
     nh++;
   }
-  // Pre-size the patch buffer: every emitted line costs its bytes + a
-  // 1-byte prefix (+3 for a missing trailing newline), plus hunk headers.
-  size_t est = (size_t)(n + m) * 48 + 4096;
-  if (buf_reserve(out, est) != OK) { free(ch); return ERR_OOM; }
+  size_t est = (size_t)(deleted + inserted + nh * 8) * 64 + 4096;
+  if (buf_reserve(out, est) != OK) return ERR_OOM;
   uint8_t *w = out->p + out->len;
   uint8_t *end = out->p + out->cap;
-#define FMT_NEED(k) do { if ((size_t)(end - w) < (size_t)(k)) { \
+#define FMT_NEED(k) do { if (__builtin_expect((size_t)(end - w) < (size_t)(k), 0)) { \
     size_t used = (size_t)(w - out->p); \
     size_t nc = out->cap ? out->cap : 4096; while (nc < used + (size_t)(k) + 65536) nc *= 2; \
-    uint8_t *np = (uint8_t *)realloc(out->p, nc); if (!np) { free(ch); return ERR_OOM; } \
+    uint8_t *np = (uint8_t *)realloc(out->p, nc); if (!np) return ERR_OOM; \
     out->p = np; out->cap = nc; w = np + used; end = np + nc; } } while (0)
 #define EMIT_LINE(pre, txt, L) do { \
     FMT_NEED((L).len + 4); *w++ = (uint8_t)(pre); \
     memcpy(w, (txt) + (L).off, (L).len); w += (L).len; \
-    if ((L).len == 0 || (txt)[(L).off + (L).len - 1] != '\n') { memcpy(w, "\n%\n", 3); w += 3; } } while (0)
-  char hdr[128];
-  int hl = snprintf(hdr, sizeof hdr, "makefun-diff/1 old=%d new=%d hunks=%d deleted=%d inserted=%d\n", n, m, nh, deleted, inserted);
-  if (hl < 0) { free(ch); return ERR_OOM; }
-  FMT_NEED((size_t)hl); memcpy(w, hdr, (size_t)hl); w += hl;
-  // emit hunks; purely positional, exactly like the reference:
-  // keeps [at, change.o), then the change's dels and ins, then trailing keeps.
+    if (__builtin_expect((L).len == 0 || (txt)[(L).off + (L).len - 1] != '\n', 0)) { memcpy(w, "\n%\n", 3); w += 3; } } while (0)
+  FMT_NEED(128);
+  memcpy(w, "makefun-diff/1 old=", 19); w += 19; w = put_u32(w, (uint32_t)n);
+  memcpy(w, " new=", 5); w += 5; w = put_u32(w, (uint32_t)m);
+  memcpy(w, " hunks=", 7); w += 7; w = put_u32(w, (uint32_t)nh);
+  memcpy(w, " deleted=", 9); w += 9; w = put_u32(w, (uint32_t)deleted);
+  memcpy(w, " inserted=", 10); w += 10; w = put_u32(w, (uint32_t)inserted);
+  *w++ = '\n';
   int32_t ci = 0;
   while (ci < nch) {
     int32_t cj = ci;
@@ -1102,10 +1562,12 @@ static int format_patch(const uint8_t *ot, const LineRef *ol, int32_t n,
     int32_t after = n - (last->o + last->dels); if (after > 3) after = 3;
     int32_t oldEnd = last->o + last->dels + after;
     int32_t newEnd = last->p + last->ins + after;
-    char at[128];
-    int al = snprintf(at, sizeof at, "@ %d %d %d %d\n", oldStart + 1, oldEnd - oldStart, newStart + 1, newEnd - newStart);
-    if (al < 0) { free(ch); return ERR_OOM; }
-    FMT_NEED((size_t)al); memcpy(w, at, (size_t)al); w += al;
+    FMT_NEED(64);
+    *w++ = '@'; *w++ = ' '; w = put_u32(w, (uint32_t)(oldStart + 1));
+    *w++ = ' '; w = put_u32(w, (uint32_t)(oldEnd - oldStart));
+    *w++ = ' '; w = put_u32(w, (uint32_t)(newStart + 1));
+    *w++ = ' '; w = put_u32(w, (uint32_t)(newEnd - newStart));
+    *w++ = '\n';
     int32_t at2 = oldStart;
     for (int32_t c = ci; c <= cj; c++) {
       for (; at2 < ch[c].o; at2++) { LineRef L = ol[at2]; EMIT_LINE('=', ot, L); }
@@ -1119,7 +1581,6 @@ static int format_patch(const uint8_t *ot, const LineRef *ol, int32_t n,
 #undef EMIT_LINE
 #undef FMT_NEED
   out->len = (size_t)(w - out->p);
-  free(ch);
   return OK;
 }
 // ---------------------------------------------------------------- per-case diff
@@ -1131,6 +1592,166 @@ static int format_patch(const uint8_t *ot, const LineRef *ol, int32_t n,
 // ERR_OOM / -3.
 #ifdef DIFF_DEBUG
 static double dbg_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec / 1e9; }
+#endif
+
+// Intern middle lines into dense IDs (0..nextId-1) and per-side counts.
+// Pre-sized to total = na + nb (exact upper bound on nextId, zero reallocs).
+// Two implementations: scalar hash_bytes (fallback) and CPUID-gated SSE4.2
+// 3-lane CRC32C (same sampled first/middle/last lanes, memcmp verifies equality).
+static uint32_t intern_lines_scalar(
+    const uint8_t *ot, const LineRef *ol, uint32_t prefix, uint32_t na,
+    const uint8_t *nt, const LineRef *nl, uint32_t nb,
+    int32_t *table, uint32_t mask,
+    int32_t *oldId, int32_t *newId,
+    uint32_t *idOff, uint32_t *idLen, uint8_t *idBuf, int32_t *cntA, int32_t *cntB,
+    uint32_t *idFirstOld) {
+  uint32_t nextId = 0;
+  for (uint32_t i = 0; i < na; i++) {
+    LineRef L = ol[prefix + i];
+    uint64_t h = hash_bytes(ot + L.off, L.len);
+    uint32_t slot = (uint32_t)h & mask;
+    int32_t id;
+    for (;;) {
+      int32_t cur = table[slot];
+      if (cur < 0) {
+        id = (int32_t)nextId++;
+        table[slot] = id;
+        idOff[id] = L.off; idLen[id] = L.len; idBuf[id] = 0; cntA[id] = 1; cntB[id] = 0;
+        idFirstOld[id] = i;
+        break;
+      }
+      if (idLen[cur] == L.len && memcmp(ot + idOff[cur], ot + L.off, L.len) == 0) {
+        id = cur; cntA[id]++;
+        break;
+      }
+      slot = (slot + 1) & mask;
+    }
+    oldId[i] = id;
+  }
+  uint32_t pred = 0;
+  for (uint32_t j = 0; j < nb; j++) {
+    LineRef L = nl[prefix + j];
+    if (pred < na) {
+      LineRef OL = ol[prefix + pred];
+      if (OL.len == L.len && (L.len == 0 || memcmp(ot + OL.off, nt + L.off, L.len) == 0)) {
+        int32_t id = oldId[pred];
+        newId[j] = id; cntB[id]++; pred++;
+        continue;
+      }
+    }
+    uint64_t h = hash_bytes(nt + L.off, L.len);
+    uint32_t slot = (uint32_t)h & mask;
+    int32_t id;
+    for (;;) {
+      int32_t cur = table[slot];
+      if (cur < 0) {
+        id = (int32_t)nextId++;
+        table[slot] = id;
+        idOff[id] = L.off; idLen[id] = L.len; idBuf[id] = 1; cntA[id] = 0; cntB[id] = 1;
+        break;
+      }
+      const uint8_t *bt = idBuf[cur] ? nt : ot;
+      if (idLen[cur] == L.len && memcmp(bt + idOff[cur], nt + L.off, L.len) == 0) {
+        id = cur; cntB[id]++;
+        if (cntA[id] == 1) pred = idFirstOld[id] + 1;
+        break;
+      }
+      slot = (slot + 1) & mask;
+    }
+    newId[j] = id;
+  }
+  return nextId;
+}
+
+#if defined(__x86_64__)
+__attribute__((target("sse4.2")))
+static inline uint32_t hash_bytes_crc32c(const uint8_t *p, uint32_t len) {
+  uint64_t h = _mm_crc32_u32(0x9E3779B9u, len);
+  if (len >= 8) {
+    uint64_t w0, w1, w2;
+    memcpy(&w0, p, 8);
+    memcpy(&w1, p + (len >> 1) - 4, 8);
+    memcpy(&w2, p + len - 8, 8);
+    h = _mm_crc32_u64(h, w0);
+    h = _mm_crc32_u64(h, w1);
+    h = _mm_crc32_u64(h, w2);
+  } else if (len >= 4) {
+    uint32_t w0, w1;
+    memcpy(&w0, p, 4);
+    memcpy(&w1, p + len - 4, 4);
+    h = _mm_crc32_u32((uint32_t)h, w0);
+    h = _mm_crc32_u32((uint32_t)h, w1);
+  } else if (len > 0) {
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < len; i++) w |= (uint32_t)p[i] << (8 * i);
+    h = _mm_crc32_u32((uint32_t)h, w);
+  }
+  return (uint32_t)h;
+}
+
+__attribute__((target("sse4.2")))
+static uint32_t intern_lines_sse42(
+    const uint8_t *ot, const LineRef *ol, uint32_t prefix, uint32_t na,
+    const uint8_t *nt, const LineRef *nl, uint32_t nb,
+    int32_t *table, uint32_t mask,
+    int32_t *oldId, int32_t *newId,
+    uint32_t *idOff, uint32_t *idLen, uint8_t *idBuf, int32_t *cntA, int32_t *cntB,
+    uint32_t *idFirstOld) {
+  uint32_t nextId = 0;
+  for (uint32_t i = 0; i < na; i++) {
+    LineRef L = ol[prefix + i];
+    uint32_t slot = hash_bytes_crc32c(ot + L.off, L.len) & mask;
+    int32_t id;
+    for (;;) {
+      int32_t cur = table[slot];
+      if (cur < 0) {
+        id = (int32_t)nextId++;
+        table[slot] = id;
+        idOff[id] = L.off; idLen[id] = L.len; idBuf[id] = 0; cntA[id] = 1; cntB[id] = 0;
+        idFirstOld[id] = i;
+        break;
+      }
+      if (idLen[cur] == L.len && memcmp(ot + idOff[cur], ot + L.off, L.len) == 0) {
+        id = cur; cntA[id]++;
+        break;
+      }
+      slot = (slot + 1) & mask;
+    }
+    oldId[i] = id;
+  }
+  uint32_t pred = 0;
+  for (uint32_t j = 0; j < nb; j++) {
+    LineRef L = nl[prefix + j];
+    if (pred < na) {
+      LineRef OL = ol[prefix + pred];
+      if (OL.len == L.len && (L.len == 0 || memcmp(ot + OL.off, nt + L.off, L.len) == 0)) {
+        int32_t id = oldId[pred];
+        newId[j] = id; cntB[id]++; pred++;
+        continue;
+      }
+    }
+    uint32_t slot = hash_bytes_crc32c(nt + L.off, L.len) & mask;
+    int32_t id;
+    for (;;) {
+      int32_t cur = table[slot];
+      if (cur < 0) {
+        id = (int32_t)nextId++;
+        table[slot] = id;
+        idOff[id] = L.off; idLen[id] = L.len; idBuf[id] = 1; cntA[id] = 0; cntB[id] = 1;
+        break;
+      }
+      const uint8_t *bt = idBuf[cur] ? nt : ot;
+      if (idLen[cur] == L.len && memcmp(bt + idOff[cur], nt + L.off, L.len) == 0) {
+        id = cur; cntB[id]++;
+        if (cntA[id] == 1) pred = idFirstOld[id] + 1;
+        break;
+      }
+      slot = (slot + 1) & mask;
+    }
+    newId[j] = id;
+  }
+  return nextId;
+}
 #endif
 
 static int diff_one(const uint8_t *ot, uint32_t olen, const uint8_t *nt, uint32_t nlen,
@@ -1174,83 +1795,30 @@ static int diff_one(const uint8_t *ot, uint32_t olen, const uint8_t *nt, uint32_
   int32_t *table = (int32_t *)malloc(cap * sizeof(int32_t));
   int32_t *oldId = (int32_t *)malloc((na ? na : 1) * sizeof(int32_t));
   int32_t *newId = (int32_t *)malloc((nb ? nb : 1) * sizeof(int32_t));
-  uint32_t *idOff = NULL, *idLen = NULL;
+  uint32_t *idOff = NULL, *idLen = NULL, *idFirstOld = NULL;
   uint8_t *idBuf = NULL;
   int32_t *cntA = NULL, *cntB = NULL;
   if (!table || !oldId || !newId) { rc = ERR_OOM; goto done_intern; }
-  for (uint32_t i = 0; i < cap; i++) table[i] = -1;
-  uint32_t idCap = 64, nextId = 0;
+  memset(table, 0xFF, cap * sizeof(int32_t));
+  uint32_t idCap = total ? total : 1, nextId = 0;
   idOff = (uint32_t *)malloc(idCap * sizeof(uint32_t));
   idLen = (uint32_t *)malloc(idCap * sizeof(uint32_t));
   idBuf = (uint8_t *)malloc(idCap);
   cntA = (int32_t *)malloc(idCap * sizeof(int32_t));
   cntB = (int32_t *)malloc(idCap * sizeof(int32_t));
-  if (!idOff || !idLen || !idBuf || !cntA || !cntB) { rc = ERR_OOM; goto done_intern; }
+  idFirstOld = (uint32_t *)malloc(idCap * sizeof(uint32_t));
+  if (!idOff || !idLen || !idBuf || !cntA || !cntB || !idFirstOld) { rc = ERR_OOM; goto done_intern; }
   {
     uint32_t mask = cap - 1;
-    for (uint32_t i = 0; i < na; i++) {
-      LineRef L = ol[prefix + i];
-      uint64_t h = hash_bytes(ot + L.off, L.len);
-      uint32_t slot = (uint32_t)h & mask;
-      int32_t id;
-      for (;;) {
-        int32_t cur = table[slot];
-        if (cur < 0) {
-          id = (int32_t)nextId++;
-          if (nextId > idCap) {
-            idCap *= 2;
-            uint32_t *no = (uint32_t *)realloc(idOff, idCap * sizeof(uint32_t));
-            uint32_t *nl2 = (uint32_t *)realloc(idLen, idCap * sizeof(uint32_t));
-            uint8_t *nb2 = (uint8_t *)realloc(idBuf, idCap);
-            int32_t *na2 = (int32_t *)realloc(cntA, idCap * sizeof(int32_t));
-            int32_t *nb3 = (int32_t *)realloc(cntB, idCap * sizeof(int32_t));
-            if (!no || !nl2 || !nb2 || !na2 || !nb3) { free(no ? no : idOff); free(nl2 ? nl2 : idLen); free(nb2 ? nb2 : idBuf); free(na2 ? na2 : cntA); free(nb3 ? nb3 : cntB); rc = ERR_OOM; goto done_intern; }
-            idOff = no; idLen = nl2; idBuf = nb2; cntA = na2; cntB = nb3;
-          }
-          table[slot] = id;
-          idOff[id] = L.off; idLen[id] = L.len; idBuf[id] = 0; cntA[id] = 1; cntB[id] = 0;
-          break;
-        }
-        if (idLen[cur] == L.len && memcmp(ot + idOff[cur], ot + L.off, L.len) == 0) {
-          // idBuf[cur]==0 always here (first occurrence stored from old side)
-          id = cur; cntA[id]++;
-          break;
-        }
-        slot = (slot + 1) & mask;
-      }
-      oldId[i] = id;
-    }
-    for (uint32_t j = 0; j < nb; j++) {
-      LineRef L = nl[prefix + j];
-      uint64_t h = hash_bytes(nt + L.off, L.len);
-      uint32_t slot = (uint32_t)h & mask;
-      int32_t id = -1;
-      for (;;) {
-        int32_t cur = table[slot];
-        if (cur < 0) {
-          id = (int32_t)nextId++;
-          if (nextId > idCap) {
-            idCap *= 2;
-            uint32_t *no = (uint32_t *)realloc(idOff, idCap * sizeof(uint32_t));
-            uint32_t *nl2 = (uint32_t *)realloc(idLen, idCap * sizeof(uint32_t));
-            uint8_t *nb2 = (uint8_t *)realloc(idBuf, idCap);
-            int32_t *na2 = (int32_t *)realloc(cntA, idCap * sizeof(int32_t));
-            int32_t *nb3 = (int32_t *)realloc(cntB, idCap * sizeof(int32_t));
-            if (!no || !nl2 || !nb2 || !na2 || !nb3) { free(no ? no : idOff); free(nl2 ? nl2 : idLen); free(nb2 ? nb2 : idBuf); free(na2 ? na2 : cntA); free(nb3 ? nb3 : cntB); rc = ERR_OOM; goto done_intern; }
-            idOff = no; idLen = nl2; idBuf = nb2; cntA = na2; cntB = nb3;
-          }
-          table[slot] = id;
-          idOff[id] = L.off; idLen[id] = L.len; idBuf[id] = 1; cntA[id] = 0; cntB[id] = 1;
-          break;
-        }
-        const uint8_t *bt = idBuf[cur] ? nt : ot;
-        if (idLen[cur] == L.len && memcmp(bt + idOff[cur], nt + L.off, L.len) == 0) {
-          id = cur; cntB[id]++;
-          break;
-        }
-        slot = (slot + 1) & mask;
-      }
-      newId[j] = id;
+#if defined(__x86_64__)
+    if (cpu_has_sse42()) {
+      nextId = intern_lines_sse42(ot, ol, prefix, na, nt, nl, nb,
+                                  table, mask, oldId, newId, idOff, idLen, idBuf, cntA, cntB, idFirstOld);
+    } else
+#endif
+    {
+      nextId = intern_lines_scalar(ot, ol, prefix, na, nt, nl, nb,
+                                   table, mask, oldId, newId, idOff, idLen, idBuf, cntA, cntB, idFirstOld);
     }
   }
 #ifdef DIFF_DEBUG
@@ -1273,29 +1841,35 @@ static int diff_one(const uint8_t *ot, uint32_t olen, const uint8_t *nt, uint32_
     int32_t *remUA = NULL, *maxScoreA = NULL, *remUB = NULL, *maxScoreB = NULL;
     int32_t dbgD = -1;
     if (!(v0 == naR && v0 == nbR) && U > 512) {
-      // unique-both ids and their reduced positions
-      uint8_t *isUniq = (uint8_t *)calloc(nextId ? nextId : 1, 1);
+      // unique-both ids and their reduced positions (-1 when not unique on both sides)
       int32_t *posA = (int32_t *)malloc((nextId ? nextId : 1) * sizeof(int32_t));
       int32_t *posB = (int32_t *)malloc((nextId ? nextId : 1) * sizeof(int32_t));
       int32_t uniqCount = 0;
-      if (isUniq && posA && posB) {
-        for (uint32_t id = 0; id < nextId; id++) { posA[id] = -1; posB[id] = -1; if (cntA[id] == 1 && cntB[id] == 1) { isUniq[id] = 1; uniqCount++; } }
-        for (int32_t i = 0; i < naR; i++) posA[aRed[i]] = i;
-        for (int32_t j = 0; j < nbR; j++) posB[bRed[j]] = j;
+      if (posA && posB) {
+        memset(posA, 0xFF, (nextId ? nextId : 1) * sizeof(int32_t));
+        memset(posB, 0xFF, (nextId ? nextId : 1) * sizeof(int32_t));
+        for (int32_t i = 0; i < naR; i++) {
+          int32_t id = aRed[i];
+          if (cntA[id] == 1 && cntB[id] == 1) { posA[id] = i; uniqCount++; }
+        }
         if (uniqCount >= 16) {
+          for (int32_t j = 0; j < nbR; j++) {
+            int32_t id = bRed[j];
+            if (posA[id] >= 0) posB[id] = j;
+          }
           remUA = (int32_t *)malloc(((size_t)naR + 1) * sizeof(int32_t));
           maxScoreA = (int32_t *)malloc(((size_t)naR + 1) * sizeof(int32_t));
           remUB = (int32_t *)malloc(((size_t)nbR + 1) * sizeof(int32_t));
           maxScoreB = (int32_t *)malloc(((size_t)nbR + 1) * sizeof(int32_t));
           if (remUA && maxScoreA && remUB && maxScoreB) {
-            if (compute_side_score(aRed, naR, bRed, nbR, isUniq, posB, remUA, maxScoreA) == OK &&
-                compute_side_score(bRed, nbR, aRed, naR, isUniq, posA, remUB, maxScoreB) == OK) {
+            if (compute_side_score(aRed, naR, bRed, nbR, posB, remUA, maxScoreA) == OK &&
+                compute_side_score(bRed, nbR, aRed, naR, posA, remUB, maxScoreB) == OK) {
               U = h_guided_beam_ub(aRed, naR, bRed, nbR, v0, 6, remUA, maxScoreA, remUB, maxScoreB);
             } else { free(remUA); free(maxScoreA); free(remUB); free(maxScoreB); remUA = maxScoreA = remUB = maxScoreB = NULL; }
           } else { free(remUA); free(maxScoreA); free(remUB); free(maxScoreB); remUA = maxScoreA = remUB = maxScoreB = NULL; }
         }
       }
-      free(isUniq); free(posA); free(posB);
+      free(posA); free(posB);
       if (U == naR + nbR) U = sliding_beam_ub(aRed, naR, bRed, nbR, v0, 64);
     }
 #ifdef DIFF_DEBUG
@@ -1306,50 +1880,15 @@ static int diff_one(const uint8_t *ot, uint32_t olen, const uint8_t *nt, uint32_
     if (rc == OK) dbgD = tr.D;
     free(remUA); free(maxScoreA); free(remUB); free(maxScoreB);
     if (rc == OK) {
-      uint8_t *kind = NULL; int32_t *oa = NULL, *ob = NULL, nops = 0;
-      rc = myers_backtrace(aRed, naR, bRed, nbR, &tr, &kind, &oa, &ob, &nops);
+      Change *ch = NULL; int32_t nch = 0, deleted = 0, inserted = 0;
+      rc = myers_backtrace_changes(naR, nbR, &tr, aMap, bMap,
+                                   (int32_t)prefix, (int32_t)n, (int32_t)m, (int32_t)suffix,
+                                   &ch, &nch, &deleted, &inserted);
 #ifdef DIFF_DEBUG
       t_myers = dbg_now();
 #endif
-      if (rc == OK) {
-        // Map reduced ops to full-coordinate ops with forced gaps + prefix/suffix keeps.
-        int32_t fcap = n + m + 16, fn = 0;
-        uint8_t *fk = (uint8_t *)malloc((size_t)fcap);
-        int32_t *fa = (int32_t *)malloc((size_t)fcap * sizeof(int32_t));
-        int32_t *fb = (int32_t *)malloc((size_t)fcap * sizeof(int32_t));
-        if (!fk || !fa || !fb) { free(fk); free(fa); free(fb); rc = ERR_OOM; }
-        else {
-#define FPUSH(k, av, bv) do { if (rc == OK) { if (fn == fcap) { fcap *= 2; uint8_t *nk = (uint8_t *)realloc(fk, (size_t)fcap); int32_t *na = (int32_t *)realloc(fa, (size_t)fcap * sizeof(int32_t)); int32_t *nb = (int32_t *)realloc(fb, (size_t)fcap * sizeof(int32_t)); if (!nk || !na || !nb) { free(nk ? nk : fk); free(na ? na : fa); free(nb ? nb : fb); fk = NULL; fa = NULL; fb = NULL; rc = ERR_OOM; } else { fk = nk; fa = na; fb = nb; } } if (rc == OK) { fk[fn] = (uint8_t)(k); fa[fn] = (av); fb[fn] = (bv); fn++; } } } while (0)
-          int32_t posA = (int32_t)prefix, posB = (int32_t)prefix;
-          for (int32_t i = 0; i < (int32_t)prefix; i++) FPUSH(0, i, i);
-          for (int32_t i = 0; i < nops && rc == OK; i++) {
-            if (kind[i] == 0) {
-              int32_t ta = aMap[oa[i]], tb = bMap[ob[i]];
-              while (posA < ta) { FPUSH(1, posA, -1); posA++; }
-              while (posB < tb) { FPUSH(2, -1, posB); posB++; }
-              FPUSH(0, ta, tb); posA = ta + 1; posB = tb + 1;
-            } else if (kind[i] == 1) {
-              int32_t ta = aMap[oa[i]];
-              while (posA < ta) { FPUSH(1, posA, -1); posA++; }
-              FPUSH(1, ta, -1); posA = ta + 1;
-            } else {
-              int32_t tb = bMap[ob[i]];
-              while (posB < tb) { FPUSH(2, -1, posB); posB++; }
-              FPUSH(2, -1, tb); posB = tb + 1;
-            }
-          }
-          if (rc == OK) {
-            int32_t midEndA = (int32_t)(n - suffix), midEndB = (int32_t)(m - suffix);
-            while (posA < midEndA) { FPUSH(1, posA, -1); posA++; }
-            while (posB < midEndB) { FPUSH(2, -1, posB); posB++; }
-            for (int32_t i = (int32_t)(n - suffix); i < (int32_t)n; i++) FPUSH(0, i, i);
-          }
-#undef FPUSH
-          if (rc == OK) rc = format_patch(ot, ol, (int32_t)n, nt, nl, (int32_t)m, fk, fa, fn, out);
-        }
-        free(fk); free(fa); free(fb);
-      }
-      free(kind); free(oa); free(ob);
+      if (rc == OK) rc = format_patch(ot, ol, (int32_t)n, nt, nl, (int32_t)m, ch, nch, deleted, inserted, out);
+      free(ch);
       free(tr.v); free(tr.row_off); free(tr.row_jmin); free(tr.row_jmax);
     }
     free(aRed); free(bRed); free(aMap); free(bMap);
@@ -1364,7 +1903,7 @@ done_intern:
   dbg_cells = 0; dbg_snake = 0;
 #endif
   free(table); free(oldId); free(newId);
-  free(idOff); free(idLen); free(idBuf); free(cntA); free(cntB);
+  free(idOff); free(idLen); free(idBuf); free(cntA); free(cntB); free(idFirstOld);
   if (own_lines) { free(ol); free(nl); }
   return rc;
 }
@@ -1377,7 +1916,7 @@ done_intern:
 // single special byte is handled and the fast path resumes immediately.
 // v4: writes through a raw cursor (one reserve check per chunk instead of
 // a buf_put call per byte-run); the emitted bytes are identical to v3's.
-static int json_escape_into(Buf *out, const uint8_t *s, size_t len) {
+static int json_escape_into_scalar(Buf *out, const uint8_t *s, size_t len) {
   static const char hexd[] = "0123456789abcdef";
   if (buf_reserve(out, len + 16) != OK) return ERR_OOM;
   uint8_t *w = out->p + out->len;
@@ -1428,21 +1967,105 @@ static int json_escape_into(Buf *out, const uint8_t *s, size_t len) {
   out->len = (size_t)(w - out->p);
   return OK;
 }
+
+#if defined(__x86_64__)
+__attribute__((target("avx2")))
+static int json_escape_into_avx2(Buf *out, const uint8_t *s, size_t len) {
+  static const char hexd[] = "0123456789abcdef";
+  if (buf_reserve(out, len + (len >> 3) + 64) != OK) return ERR_OOM;
+  uint8_t *w = out->p + out->len;
+  uint8_t *end = out->p + out->cap;
+#define ESC_NEED2(k) do { if (__builtin_expect((size_t)(end - w) < (size_t)(k), 0)) { \
+    size_t used = (size_t)(w - out->p); \
+    size_t nc = out->cap ? out->cap : 4096; while (nc < used + (size_t)(k) + 65536) nc *= 2; \
+    uint8_t *np = (uint8_t *)realloc(out->p, nc); if (!np) return ERR_OOM; \
+    out->p = np; out->cap = nc; w = np + used; end = np + nc; } } while (0)
+  const __m256i vmask = _mm256_set1_epi8((char)0xE0);
+  const __m256i vzero = _mm256_setzero_si256();
+  const __m256i vdq   = _mm256_set1_epi8('"');
+  const __m256i vbs   = _mm256_set1_epi8('\\');
+  size_t i = 0;
+  while (i + 32 <= len) {
+    ESC_NEED2(64);
+    __m256i v = _mm256_loadu_si256((const __m256i *)(s + i));
+    __m256i lt20 = _mm256_cmpeq_epi8(_mm256_and_si256(v, vmask), vzero);
+    __m256i sp   = _mm256_or_si256(lt20, _mm256_or_si256(_mm256_cmpeq_epi8(v, vdq), _mm256_cmpeq_epi8(v, vbs)));
+    uint32_t m   = (uint32_t)_mm256_movemask_epi8(sp);
+    _mm256_storeu_si256((__m256i *)w, v);
+    if (!m) { w += 32; i += 32; continue; }
+    unsigned b = (unsigned)__builtin_ctz(m);
+    w += b; i += b;
+    uint8_t c = s[i++];
+    if (__builtin_expect(c == '\n', 1)) { w[0] = '\\'; w[1] = 'n'; w += 2; continue; }
+    if (c == '\r') {
+      if (i < len && s[i] == '\n') { w[0] = '\\'; w[1] = 'r'; w[2] = '\\'; w[3] = 'n'; w += 4; i++; continue; }
+      w[0] = '\\'; w[1] = 'r'; w += 2; continue;
+    }
+    switch (c) {
+      case '"':  w[0] = '\\'; w[1] = '"';  w += 2; break;
+      case '\\': w[0] = '\\'; w[1] = '\\'; w += 2; break;
+      case '\b': w[0] = '\\'; w[1] = 'b';  w += 2; break;
+      case '\f': w[0] = '\\'; w[1] = 'f';  w += 2; break;
+      case '\t': w[0] = '\\'; w[1] = 't';  w += 2; break;
+      default:
+        w[0] = '\\'; w[1] = 'u'; w[2] = '0'; w[3] = '0'; w[4] = hexd[c >> 4]; w[5] = hexd[c & 15]; w += 6;
+        break;
+    }
+  }
+  while (i < len) {
+    ESC_NEED2(8);
+    uint8_t c = s[i++];
+    switch (c) {
+      case '"':  w[0] = '\\'; w[1] = '"';  w += 2; break;
+      case '\\': w[0] = '\\'; w[1] = '\\'; w += 2; break;
+      case '\b': w[0] = '\\'; w[1] = 'b';  w += 2; break;
+      case '\f': w[0] = '\\'; w[1] = 'f';  w += 2; break;
+      case '\n': w[0] = '\\'; w[1] = 'n';  w += 2; break;
+      case '\r': w[0] = '\\'; w[1] = 'r';  w += 2; break;
+      case '\t': w[0] = '\\'; w[1] = 't';  w += 2; break;
+      default:
+        if (c < 0x20) {
+          w[0] = '\\'; w[1] = 'u'; w[2] = '0'; w[3] = '0'; w[4] = hexd[c >> 4]; w[5] = hexd[c & 15]; w += 6;
+        } else {
+          *w++ = c;
+        }
+    }
+  }
+#undef ESC_NEED2
+  out->len = (size_t)(w - out->p);
+  return OK;
+}
+#endif
+
+static int json_escape_into(Buf *out, const uint8_t *s, size_t len) {
+#if defined(__x86_64__)
+  if (cpu_has_avx2()) return json_escape_into_avx2(out, s, len);
+#endif
+  return json_escape_into_scalar(out, s, len);
+}
+
 // Diff every case of the parsed cases array into answers.json bytes.
+// Pre-sizes the output buffer and reuses one scratch patch Buf across cases
+// (reset to len=0 before each case; no case data is ever cached across cases).
 static int run_all(Case *cases, uint32_t ncases, Buf *out) {
+  size_t total_in = 0;
+  for (uint32_t i = 0; i < ncases; i++) total_in += (size_t)cases[i].olen + (size_t)cases[i].nlen;
+  size_t est_out = (total_in >> 2) + 65536;
+  if (buf_reserve(out, est_out) != OK) return ERR_OOM;
   if (buf_putc(out, '[') != OK) return ERR_OOM;
+  Buf patch = {0};
   for (uint32_t i = 0; i < ncases; i++) {
-    Buf patch = {0};
+    patch.len = 0;
     int rc = diff_one(cases[i].oldp, cases[i].olen, cases[i].newp, cases[i].nlen,
                       cases[i].ol, cases[i].n, cases[i].nl, cases[i].m, &patch);
     if (rc != OK) { free(patch.p); return rc; }
     if (i > 0 && buf_putc(out, ',') != OK) { free(patch.p); return ERR_OOM; }
     if (buf_putc(out, '"') != OK) { free(patch.p); return ERR_OOM; }
     rc = json_escape_into(out, patch.p, patch.len);
-    free(patch.p);
-    if (rc != OK) return rc;
-    if (buf_putc(out, '"') != OK) return ERR_OOM;
+    if (rc != OK) { free(patch.p); return rc; }
+    if (buf_putc(out, '"') != OK) { free(patch.p); return ERR_OOM; }
   }
+  free(patch.p);
   if (buf_putc(out, ']') != OK) return ERR_OOM;
   return OK;
 }
@@ -1458,6 +2081,10 @@ static napi_value throw_err(napi_env env, const char *msg) {
   napi_create_error(env, NULL, m, &e);
   napi_throw(env, e);
   return NULL;
+}
+
+static void free_ext_buf(napi_env env, void *data, void *hint) {
+  (void)env; (void)hint; free(data);
 }
 
 static napi_value napi_run_all(napi_env env, napi_callback_info info) {
@@ -1486,6 +2113,10 @@ static napi_value napi_run_all(napi_env env, napi_callback_info info) {
   if (rc == NEED_FALLBACK) { free(out.p); return throw_err(env, "NEED_FALLBACK"); }
   if (rc != OK) { free(out.p); return throw_err(env, "diff failed"); }
   napi_value ret;
+  if (out.len > 0 && out.p &&
+      napi_create_external_buffer(env, out.len, out.p, free_ext_buf, NULL, &ret) == napi_ok) {
+    return ret;
+  }
   if (napi_create_buffer_copy(env, out.len, out.p, NULL, &ret) != napi_ok) { free(out.p); return throw_err(env, "buffer copy failed"); }
   free(out.p);
   return ret;
