@@ -531,12 +531,16 @@ export function run(input) {
   const aLast = oldNoNL ? na - 1 : na;
   const bLast = newNoNL ? nb - 1 : nb;
   if (na <= nb) {
+    const firstPos = use16 ? new Uint16Array(na) : new Int32Array(na);
     for (let i = 0; i < aLast; i++) {
       const line = aMid[i];
       let id = ids.get(line);
       if (id === undefined) {
         id = nextId++;
         ids.set(line, id);
+        firstPos[id] = i;
+      } else {
+        firstPos[id] = miss;
       }
       aId[i] = id;
     }
@@ -549,21 +553,40 @@ export function run(input) {
       }
       aId[na - 1] = id;
     }
+    let shift = 0;
     for (let i = 0; i < bLast; i++) {
-      const id = ids.get(bMid[i]);
-      bId[i] = id === undefined ? miss : id;
+      const line = bMid[i];
+      const j = i + shift;
+      if (j >= 0 && j < aLast && line === aMid[j]) {
+        bId[i] = aId[j];
+      } else if (i > 0 && line === bMid[i - 1]) {
+        bId[i] = bId[i - 1];
+      } else {
+        const id = ids.get(line);
+        if (id === undefined) {
+          bId[i] = miss;
+        } else {
+          bId[i] = id;
+          const fp = firstPos[id];
+          if (fp !== miss) shift = fp - i;
+        }
+      }
     }
     if (newNoNL) {
       const id = ids.get(`\n${bMid[nb - 1]}`);
       bId[nb - 1] = id === undefined ? miss : id;
     }
   } else {
+    const firstPos = use16 ? new Uint16Array(nb) : new Int32Array(nb);
     for (let i = 0; i < bLast; i++) {
       const line = bMid[i];
       let id = ids.get(line);
       if (id === undefined) {
         id = nextId++;
         ids.set(line, id);
+        firstPos[id] = i;
+      } else {
+        firstPos[id] = miss;
       }
       bId[i] = id;
     }
@@ -576,9 +599,24 @@ export function run(input) {
       }
       bId[nb - 1] = id;
     }
+    let shift = 0;
     for (let i = 0; i < aLast; i++) {
-      const id = ids.get(aMid[i]);
-      aId[i] = id === undefined ? miss : id;
+      const line = aMid[i];
+      const j = i + shift;
+      if (j >= 0 && j < bLast && line === bMid[j]) {
+        aId[i] = bId[j];
+      } else if (i > 0 && line === aMid[i - 1]) {
+        aId[i] = aId[i - 1];
+      } else {
+        const id = ids.get(line);
+        if (id === undefined) {
+          aId[i] = miss;
+        } else {
+          aId[i] = id;
+          const fp = firstPos[id];
+          if (fp !== miss) shift = fp - i;
+        }
+      }
     }
     if (oldNoNL) {
       const id = ids.get(`\n${aMid[na - 1]}`);
